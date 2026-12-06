@@ -219,6 +219,10 @@ public sealed class BarrierUnitOfWork(IMasterUnitOfWork inner, Barrier barrier) 
 
         return await inner.SaveChangesAsync(cancellationToken);
     }
+
+    public Task<TResult> ExecuteInTransactionAsync<TResult>(
+        Func<CancellationToken, Task<MasterTransactionDecision<TResult>>> operation, CancellationToken cancellationToken = default)
+        => inner.ExecuteInTransactionAsync(operation, cancellationToken);
 }
 
 /// <summary>
@@ -239,15 +243,50 @@ public sealed class GateUnitOfWork(IMasterUnitOfWork inner, TaskCompletionSource
 
         return await inner.SaveChangesAsync(cancellationToken);
     }
+
+    public Task<TResult> ExecuteInTransactionAsync<TResult>(
+        Func<CancellationToken, Task<MasterTransactionDecision<TResult>>> operation, CancellationToken cancellationToken = default)
+        => inner.ExecuteInTransactionAsync(operation, cancellationToken);
 }
 
 /// <summary>Saves for real, then throws: the commit happened but the caller sees a failure.</summary>
 public sealed class CommitThenThrowUnitOfWork(IMasterUnitOfWork inner) : IMasterUnitOfWork
 {
+    private int _inTransaction;
+
     public async Task<int> SaveChangesAsync(CancellationToken cancellationToken = default)
     {
+        // R2-DEV-03B: inside an explicit transaction a SaveChanges is not the commit; the commit
+        // (and its ambiguous failure) is simulated by ExecuteInTransactionAsync below.
+        if (Volatile.Read(ref _inTransaction) > 0)
+            return await inner.SaveChangesAsync(cancellationToken);
+
         await inner.SaveChangesAsync(cancellationToken);
         throw new DbUpdateException("simulated: connection lost after commit", new TimeoutException("simulated"));
+    }
+
+    /// <summary>R2-DEV-03B: really commits (when the operation asks to), then reports the commit outcome as unknown.</summary>
+    public async Task<TResult> ExecuteInTransactionAsync<TResult>(
+        Func<CancellationToken, Task<MasterTransactionDecision<TResult>>> operation, CancellationToken cancellationToken = default)
+    {
+        var committed = false;
+        Interlocked.Increment(ref _inTransaction);
+        try
+        {
+            var result = await inner.ExecuteInTransactionAsync(async ct =>
+            {
+                var decision = await operation(ct);
+                committed = decision.ShouldCommit;
+                return decision;
+            }, cancellationToken);
+            if (!committed) return result;
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _inTransaction);
+        }
+
+        throw new MasterCommitOutcomeUnknownException(new TimeoutException("simulated: connection lost after commit"));
     }
 }
 
@@ -255,6 +294,11 @@ public sealed class CommitThenThrowUnitOfWork(IMasterUnitOfWork inner) : IMaster
 public sealed class FailBeforeCommitUnitOfWork : IMasterUnitOfWork
 {
     public Task<int> SaveChangesAsync(CancellationToken cancellationToken = default) =>
+        throw new DbUpdateException("simulated failure before commit", new TimeoutException("simulated"));
+
+    /// <summary>R2-DEV-03B: the transaction cannot even begin — nothing runs, nothing is written.</summary>
+    public Task<TResult> ExecuteInTransactionAsync<TResult>(
+        Func<CancellationToken, Task<MasterTransactionDecision<TResult>>> operation, CancellationToken cancellationToken = default) =>
         throw new DbUpdateException("simulated failure before commit", new TimeoutException("simulated"));
 }
 

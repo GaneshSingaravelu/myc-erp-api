@@ -40,6 +40,7 @@ public class TenantManagementService_TenantScopedWriteTests
 
     private TenantManagementService Sut() => new(
         _tenants.Object,
+        new Mock<IUserSessionRepository>(MockBehavior.Strict).Object,
         _uow.Object,
         _tenantProvider.Object,
         NullLogger<TenantManagementService>.Instance);

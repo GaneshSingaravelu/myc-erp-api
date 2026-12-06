@@ -50,6 +50,21 @@ public interface IUserSessionRepository
     /// </summary>
     Task ReloadAsync(IEnumerable<UserSession> sessions, CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// R2-DEV-03B — revokes EVERY not-yet-revoked session of <paramref name="tenantId"/>, across
+    /// all users and devices, with a single UPDATE executed immediately in the current
+    /// transaction. Each matched row gets IsRevoked = true, RevokedAt, RevokedReason, and
+    /// RotationVersion + 1 — the R2-DEV-03A concurrency token — so any rotation that read the
+    /// session earlier can no longer commit against it. Already-revoked rows are not touched
+    /// (their original reason is kept) and no other tenant's rows are matched.
+    ///
+    /// <para>Must be called after <see cref="ITenantRepository.MarkInactiveAsync"/> in the same
+    /// transaction (tenant lock first). Bypasses the change tracker: it is not reflected in
+    /// UserSession entities already tracked by this context. Returns the number of sessions
+    /// revoked. Relational providers only.</para>
+    /// </summary>
+    Task<int> RevokeAllForTenantAsync(Guid tenantId, string reason, DateTime nowUtc, CancellationToken cancellationToken = default);
+
     /// <summary>Stage a consumed-token history record (committed with the rotation).</summary>
     Task AddConsumedAsync(ConsumedRefreshToken consumed, CancellationToken cancellationToken = default);
 

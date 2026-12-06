@@ -25,17 +25,20 @@ namespace ERP.Identity.Services;
 public class TenantManagementService : ITenantManagementService
 {
     private readonly ITenantRepository _tenants;
+    private readonly IUserSessionRepository _sessions;
     private readonly IMasterUnitOfWork _uow;
     private readonly ITenantProvider _tenantProvider;
     private readonly ILogger<TenantManagementService> _logger;
 
     public TenantManagementService(
         ITenantRepository tenants,
+        IUserSessionRepository sessions,
         IMasterUnitOfWork uow,
         ITenantProvider tenantProvider,
         ILogger<TenantManagementService> logger)
     {
         _tenants = tenants;
+        _sessions = sessions;
         _uow = uow;
         _tenantProvider = tenantProvider;
         _logger = logger;
@@ -228,17 +231,100 @@ public class TenantManagementService : ITenantManagementService
         return Result.Success(MapToResponse(tenant, tenant.UserTenants.Count));
     }
 
+    /// <summary>Revocation reason recorded on every session revoked by a tenant deactivation.</summary>
+    internal const string TenantDeactivatedReason = "TenantDeactivated";
+
+    /// <summary>
+    /// R2-DEV-03B — deactivates a tenant AND revokes every live session of that tenant, across
+    /// all users and devices, as ONE atomic transaction.
+    ///
+    /// <para><b>Internal primitive.</b> Still unreachable over HTTP: the DELETE route keeps its
+    /// fixed 405 (phase S-T1) and nothing else calls this. It is deliberately not tenant-scoped
+    /// through <see cref="CurrentTenantId"/> because it is not a self-service operation; it acts
+    /// on exactly the tenant it is given and on nothing else.</para>
+    ///
+    /// <para><b>Protocol</b> (see <see cref="ITenantRepository"/>): inside one transaction,
+    /// (1) the tenant row is set inactive by an UPDATE that takes its EXCLUSIVE lock — this waits
+    /// for every in-flight login/refresh of the tenant, which hold the SHARED lock until they
+    /// commit; (2) every not-yet-revoked session of the tenant is revoked by one set-based UPDATE
+    /// that also bumps the R2-DEV-03A RotationVersion; (3) commit. A login or refresh arriving
+    /// after (1) blocks on the lock and, once this commits, reads IsActive = false. Revoked
+    /// sessions are never un-revoked by anything, so re-activating the tenant later requires a
+    /// fresh login.</para>
+    ///
+    /// <para><b>Failure is never success.</b> A database failure before the commit rolls the
+    /// whole transaction back (status unchanged, no session revoked) and is reported as
+    /// <c>Tenant.DeactivationFailed</c>. A failure OF the commit leaves the outcome unknown and
+    /// is reported as <c>Tenant.DeactivationOutcomeUnknown</c> — the caller must re-check, and a
+    /// retry is safe because the operation is idempotent. An unknown tenant writes nothing and
+    /// returns <c>Tenant.NotFound</c>.</para>
+    /// </summary>
     public async Task<Result> DeactivateAsync(Guid id)
     {
-        var tenant = await _tenants.GetByIdAsync(id);
-        if (tenant is null)
+        var now = DateTime.UtcNow;
+        int? revoked;
+
+        try
+        {
+            revoked = await _uow.ExecuteInTransactionAsync<int?>(async ct =>
+            {
+                // Tenant row FIRST (exclusive lock), sessions second — the protocol's lock order.
+                if (!await _tenants.MarkInactiveAsync(id, ct))
+                    return MasterTransactionDecision<int?>.Rollback(null);
+
+                var count = await _sessions.RevokeAllForTenantAsync(id, TenantDeactivatedReason, now, ct);
+                return MasterTransactionDecision<int?>.Commit(count);
+            });
+        }
+        catch (MasterCommitOutcomeUnknownException ex)
+        {
+            _logger.LogError(ex,
+                "Deactivation of tenant {TenantId}: commit outcome UNKNOWN — the tenant may or may not be inactive with its sessions revoked. Not reported as success; re-check and retry (idempotent)",
+                id);
+            return Result.Failure(Error.Conflict(
+                "Tenant.DeactivationOutcomeUnknown",
+                "The tenant deactivation could not be confirmed. Verify the tenant's state and retry."));
+        }
+        catch (Exception ex) when (IsExpectedDatabaseFailure(ex))
+        {
+            _logger.LogError(ex,
+                "Deactivation of tenant {TenantId} failed before commit and was rolled back; tenant status and sessions unchanged",
+                id);
+            return Result.Failure(Error.Conflict(
+                "Tenant.DeactivationFailed",
+                "The tenant could not be deactivated. No changes were made."));
+        }
+
+        if (revoked is null)
             return Result.Failure(Error.NotFound("Tenant", id));
 
-        tenant.IsActive = false;
-        await _uow.SaveChangesAsync();
-
-        _logger.LogInformation("Tenant '{TenantCode}' deactivated", tenant.Code);
+        _logger.LogInformation(
+            "Tenant {TenantId} deactivated; {SessionCount} session(s) revoked atomically", id, revoked.Value);
         return Result.Success();
+    }
+
+    /// <summary>
+    /// True when the exception chain contains a recognisable database failure (ADO.NET
+    /// DbException, TimeoutException, or an EF Core / SqlClient / Npgsql exception type, matched
+    /// by namespace so this service keeps no EF Core dependency — see the
+    /// IdentityServices_Should_Not_Depend_On_EfCore architecture test). Mirrors AuthService.
+    /// Anything else is a bug and is not absorbed.
+    /// </summary>
+    private static bool IsExpectedDatabaseFailure(Exception ex)
+    {
+        for (Exception? e = ex; e is not null; e = e.InnerException)
+        {
+            if (e is System.Data.Common.DbException or TimeoutException)
+                return true;
+
+            var ns = e.GetType().Namespace ?? string.Empty;
+            if (ns.StartsWith("Microsoft.EntityFrameworkCore", StringComparison.Ordinal)
+                || ns.StartsWith("Microsoft.Data.SqlClient", StringComparison.Ordinal)
+                || ns.StartsWith("Npgsql", StringComparison.Ordinal))
+                return true;
+        }
+
+        return false;
     }
 
     private static TenantResponse MapToResponse(Tenant tenant, int userCount) => new(

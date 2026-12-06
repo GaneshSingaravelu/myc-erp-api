@@ -439,8 +439,15 @@ public class AuthService_TenantStatusTests : AuthServiceTestBase
         ctxA.Dispose(); ctxB.Dispose(); ctxV.Dispose();
     }
 
+    /// <summary>
+    /// R2-DEV-03B changed this test's first assertion. Before 03B the in-flight refresh
+    /// SUCCEEDED here (its tenant check had already passed — a TOCTOU window). It now re-reads
+    /// the tenant status inside its transaction, under the tenant lock, immediately before the
+    /// rotation commits, so a deactivation that lands mid-flight refuses the rotation and the
+    /// session is revoked. The second half (the old pair can never be refreshed) is unchanged.
+    /// </summary>
     [Fact]
-    public async Task TenantDeactivatedDuringInFlightRefresh_NextRefreshIsRejected()
+    public async Task TenantDeactivatedDuringInFlightRefresh_InFlightRotationRefused_AndNextRefreshIsRejected()
     {
         var db = Guid.NewGuid().ToString();
         var (a, ctxA, tokensA) = BuildIndependentService(db);
@@ -459,17 +466,25 @@ public class AuthService_TenantStatusTests : AuthServiceTestBase
             return "refresh-A";
         });
         var inFlight = await a.RefreshTokenAsync(new RefreshTokenRequest("x", "shared-refresh"), tenant.Code);
-        Assert.True(inFlight.IsSuccess); // TOCTOU window: check passed before deactivation committed
+        Assert.True(inFlight.IsFailure); // 03B: the locked re-check sees the deactivation
+        Assert.Equal("Auth.TenantInactive", inFlight.Error.Code);
 
         var stored = await ctxNext.Set<UserSession>().AsNoTracking().SingleAsync(s => s.Id == sessionId);
+        Assert.True(stored.IsRevoked);
+        Assert.Equal(TestRefreshTokenHasher.Hash("shared-refresh"), stored.RefreshTokenHash); // never rotated
+        Assert.Equal("shared-jti", stored.AccessTokenJti);
+        Assert.Empty(await ctxNext.Set<ConsumedRefreshToken>().AsNoTracking().ToListAsync());  // nothing consumed
         tokensNext.Setup(t => t.GetPrincipalFromExpiredToken(It.IsAny<string>()))
             .Returns(CreatePrincipal(user.Id, tenant.Code, user.SecurityStamp, stored.AccessTokenJti));
         tokensNext.Setup(t => t.GenerateRefreshToken()).Returns("refresh-next");
 
+        // Neither the original pair nor the never-issued "refresh-A" can be refreshed.
+        var original = await next.RefreshTokenAsync(new RefreshTokenRequest("x", "shared-refresh"), tenant.Code);
+        Assert.True(original.IsFailure);
         var after = await next.RefreshTokenAsync(new RefreshTokenRequest("x", "refresh-A"), tenant.Code);
 
         Assert.True(after.IsFailure);
-        Assert.Equal("Auth.TenantInactive", after.Error.Code);
+        Assert.Equal("Auth.InvalidRefreshToken", after.Error.Code); // never stored → simply unknown
         var final = await ctxNext.Set<UserSession>().AsNoTracking().SingleAsync(s => s.Id == sessionId);
         Assert.True(final.IsRevoked);
         Assert.Equal("TenantInactive", final.RevokedReason);

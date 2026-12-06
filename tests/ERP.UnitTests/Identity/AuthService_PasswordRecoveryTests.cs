@@ -561,6 +561,14 @@ public class AuthService_PasswordRecoveryTests : AuthServiceTestBase
             Calls++;
             throw new DbUpdateException("simulated failure before commit", new TimeoutException("simulated"));
         }
+
+        // R2-DEV-03B member; password recovery never opens an explicit transaction.
+        public Task<TResult> ExecuteInTransactionAsync<TResult>(
+            Func<CancellationToken, Task<MasterTransactionDecision<TResult>>> operation, CancellationToken cancellationToken = default)
+        {
+            Calls++;
+            throw new DbUpdateException("simulated failure before commit", new TimeoutException("simulated"));
+        }
     }
 
     /// <summary>SAVES, then throws — an exception although the write was committed (ambiguous outcome).</summary>
@@ -571,6 +579,11 @@ public class AuthService_PasswordRecoveryTests : AuthServiceTestBase
             await inner.SaveChangesAsync(cancellationToken);
             throw new DbUpdateException("simulated: connection lost after commit", new TimeoutException("simulated"));
         }
+
+        // R2-DEV-03B member; password recovery never opens an explicit transaction.
+        public Task<TResult> ExecuteInTransactionAsync<TResult>(
+            Func<CancellationToken, Task<MasterTransactionDecision<TResult>>> operation, CancellationToken cancellationToken = default)
+            => inner.ExecuteInTransactionAsync(operation, cancellationToken);
     }
 
     private sealed record LogEntry(Microsoft.Extensions.Logging.LogLevel Level, string Message, Exception? Exception, string State);

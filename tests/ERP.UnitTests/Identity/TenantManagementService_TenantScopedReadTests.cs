@@ -36,6 +36,7 @@ public class TenantManagementService_TenantScopedReadTests
 
     private TenantManagementService Sut() => new(
         _tenants.Object,
+        new Mock<IUserSessionRepository>(MockBehavior.Strict).Object,
         _uow.Object,
         _tenantProvider.Object,
         NullLogger<TenantManagementService>.Instance);
@@ -161,6 +162,7 @@ public class TenantManagementService_TenantScopedReadTests
             .ReturnsAsync(TenantRow(TenantB, "BETA", members: 7));
         var second = await new TenantManagementService(
             wouldResolve.Object,
+            new Mock<IUserSessionRepository>(MockBehavior.Strict).Object,
             _uow.Object,
             _tenantProvider.Object,
             NullLogger<TenantManagementService>.Instance).GetByIdAsync(TenantB);
