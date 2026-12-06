@@ -932,4 +932,214 @@ public class TenantMiddleware_TenantsPathResolutionTests
         Assert.Equal(StatusCodes.Status403Forbidden, context.Response.StatusCode);
         Assert.Equal("TENANT_MISMATCH", CodeOf(context));
     }
+
+    // ═════════════════════════════════════════════════════════════════════════
+    // R2-DEV-03C — anonymous password-recovery exception: exact POST paths only,
+    // anonymous only, no cache access, no store lookup, nothing in Items.
+    // ═════════════════════════════════════════════════════════════════════════
+
+    /// <summary>IMemoryCache that counts every access, to prove the exception never touches the cache.</summary>
+    private sealed class CountingCache(IMemoryCache inner) : IMemoryCache
+    {
+        public int Accesses;
+        public ICacheEntry CreateEntry(object key) { Interlocked.Increment(ref Accesses); return inner.CreateEntry(key); }
+        public void Remove(object key) { Interlocked.Increment(ref Accesses); inner.Remove(key); }
+        public bool TryGetValue(object key, out object? value) { Interlocked.Increment(ref Accesses); return inner.TryGetValue(key, out value); }
+        public void Dispose() => inner.Dispose();
+    }
+
+    private static DefaultHttpContext Post(string path, string? tenantHeader = null, string? tokenTenant = null)
+    {
+        var context = ContextFor(path, tenantHeader, tokenTenant);
+        context.Request.Method = HttpMethods.Post;
+        return context;
+    }
+
+    /// <summary>Exact recovery paths in every form routing maps to the same two actions.</summary>
+    public static TheoryData<string> RecoveryPaths() =>
+    [
+        "/api/v1/auth/forgot-password",
+        "/api/v1/auth/reset-password",
+        "/api/v1/Auth/forgot-password",   // [Route("api/v1/[controller]")] casing
+        "/API/V1/AUTH/RESET-PASSWORD",
+        "/api/v1/auth/forgot-password/",  // single trailing slash: same action
+        "/api/v1/auth/reset-password/",
+    ];
+
+    /// <summary>Tenant contexts the exception must make indistinguishable: missing, blank, unknown, inactive, active.</summary>
+    public static TheoryData<string?> RecoveryTenantHeaders() => [null, "", "   ", "no-such-tenant", "inactive-tenant", KnownTenantCode];
+
+    [Theory]
+    [MemberData(nameof(RecoveryPaths))]
+    public async Task C03_AnonymousRecoveryPost_AnyTenantContext_PassesThrough_NoStore_NoCache_NoItems(string path)
+    {
+        foreach (var header in RecoveryTenantHeaders())
+        {
+            // Strict store with NO setups: any lookup would throw.
+            var store = new Mock<ITenantStore>(MockBehavior.Strict);
+            var cache = new CountingCache(new MemoryCache(new MemoryCacheOptions()));
+            _nextCalled = false;
+            var context = Post(path, (string?)header);
+
+            await Sut().InvokeAsync(context, store.Object, cache);
+
+            Assert.True(_nextCalled, $"header '{header}' on {path} must reach the controller");
+            Assert.Equal(StatusCodes.Status200OK, context.Response.StatusCode); // middleware wrote nothing
+            Assert.Equal(0, context.Response.Body.Length);
+            Assert.Equal(0, cache.Accesses);
+            Assert.False(context.Items.ContainsKey("CurrentTenant"));
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task C03_AnonymousRecoveryPost_WarmOrColdCache_IdenticalTreatment(bool warm)
+    {
+        // Warm: the cache holds an INACTIVE entry and an ACTIVE entry. Cold: empty. Either way
+        // the exception neither reads nor writes the cache, and the entries are left as they were.
+        var inner = new MemoryCache(new MemoryCacheOptions());
+        if (warm)
+        {
+            inner.Set($"tenant:{TenantCode.Normalize("inactive-tenant")}", Tenant(isActive: false));
+            inner.Set($"tenant:{TenantCode.Normalize(KnownTenantCode)}", Tenant(isActive: true));
+        }
+        var cache = new CountingCache(inner);
+
+        foreach (var path in new[] { "/api/v1/auth/forgot-password", "/api/v1/auth/reset-password" })
+        foreach (var header in new[] { "inactive-tenant", KnownTenantCode, "no-such-tenant" })
+        {
+            _nextCalled = false;
+            var context = Post(path, header);
+            await Sut().InvokeAsync(context, new Mock<ITenantStore>(MockBehavior.Strict).Object, cache);
+            Assert.True(_nextCalled);
+            Assert.Equal(StatusCodes.Status200OK, context.Response.StatusCode);
+        }
+
+        Assert.Equal(0, cache.Accesses);
+        Assert.Equal(warm, inner.TryGetValue($"tenant:{TenantCode.Normalize("inactive-tenant")}", out _));
+    }
+
+    /// <summary>Requests that must NOT get the exception: similar prefixes, sub-paths, siblings, other routes.</summary>
+    public static TheoryData<string> NearMissPaths() =>
+    [
+        "/api/v1/auth/forgot-passwordx",
+        "/api/v1/auth/forgot-password-x",
+        "/api/v1/auth/forgot-password/x",
+        "/api/v1/auth/forgot-password//",
+        "/api/v1/auth/reset-password2",
+        "/api/v1/auth/reset-password/confirm",
+        "/api/v1/auth/reset",
+        "/api/v1/auth/forgot",
+        "/api/v1/auth/refresh",
+        "/api/v1/auth/change-password",
+        "/api/v2/auth/forgot-password",
+        "/x/api/v1/auth/forgot-password",
+        "/api/v1/auth/forgot-password.json",
+    ];
+
+    [Theory]
+    [MemberData(nameof(NearMissPaths))]
+    public async Task C03_SimilarPaths_KeepOrdinaryEnforcement(string path)
+    {
+        var missing = Post(path);
+        await Sut().InvokeAsync(missing, _store.Object, _cache);
+        Assert.False(_nextCalled);
+        Assert.Equal("TENANT_HEADER_MISSING", CodeOf(missing));
+
+        _store.Setup(s => s.GetByIdentifierAsync("no-such-tenant")).ReturnsAsync((TenantInfo?)null);
+        var unknown = Post(path, "no-such-tenant");
+        await Sut().InvokeAsync(unknown, _store.Object, _cache);
+        Assert.False(_nextCalled);
+        Assert.Equal("TENANT_NOT_FOUND", CodeOf(unknown));
+    }
+
+    [Theory]
+    [InlineData("GET")]
+    [InlineData("PUT")]
+    [InlineData("PATCH")]
+    [InlineData("DELETE")]
+    [InlineData("HEAD")]
+    [InlineData("OPTIONS")]
+    public async Task C03_OtherMethodsOnRecoveryPaths_KeepOrdinaryEnforcement(string method)
+    {
+        _store.Setup(s => s.GetByIdentifierAsync("inactive-tenant")).ReturnsAsync(Tenant(isActive: false));
+        foreach (var path in new[] { "/api/v1/auth/forgot-password", "/api/v1/auth/reset-password" })
+        {
+            var missing = ContextFor(path);
+            missing.Request.Method = method;
+            await Sut().InvokeAsync(missing, _store.Object, _cache);
+            Assert.False(_nextCalled);
+            Assert.Equal("TENANT_HEADER_MISSING", CodeOf(missing));
+
+            var inactive = ContextFor(path, "inactive-tenant");
+            inactive.Request.Method = method;
+            await Sut().InvokeAsync(inactive, _store.Object, _cache);
+            Assert.False(_nextCalled);
+            Assert.Equal("TENANT_INACTIVE", CodeOf(inactive));
+        }
+    }
+
+    [Theory]
+    [InlineData("/api/v1/auth/forgot-password")]
+    [InlineData("/api/v1/auth/reset-password")]
+    public async Task C03_AuthenticatedOnRecoveryPath_KeepsFullEnforcement(string path)
+    {
+        // Missing header.
+        var missing = Post(path, tenantHeader: null, tokenTenant: KnownTenantCode);
+        await Sut().InvokeAsync(missing, _store.Object, _cache);
+        Assert.False(_nextCalled);
+        Assert.Equal("TENANT_HEADER_MISSING", CodeOf(missing));
+
+        // Header/claim mismatch: 403 before any lookup (strict store has no setup for it).
+        var mismatch = Post(path, "other-tenant", tokenTenant: KnownTenantCode);
+        await Sut().InvokeAsync(mismatch, _store.Object, _cache);
+        Assert.False(_nextCalled);
+        Assert.Equal("TENANT_MISMATCH", CodeOf(mismatch));
+
+        // Authenticated identity WITHOUT a tenant_id claim: still not exempt.
+        var noClaim = Post(path, KnownTenantCode);
+        noClaim.User = new ClaimsPrincipal(new ClaimsIdentity([new Claim("sub", "user-1")], authenticationType: "Test"));
+        await Sut().InvokeAsync(noClaim, _store.Object, _cache);
+        Assert.False(_nextCalled);
+        Assert.Equal("TENANT_MISMATCH", CodeOf(noClaim));
+
+        // Unknown tenant named by both: fresh lookup → 404.
+        _store.Setup(s => s.GetByIdentifierAsync("ghost")).ReturnsAsync((TenantInfo?)null);
+        var unknown = Post(path, "ghost", tokenTenant: "ghost");
+        await Sut().InvokeAsync(unknown, _store.Object, _cache);
+        Assert.False(_nextCalled);
+        Assert.Equal("TENANT_NOT_FOUND", CodeOf(unknown));
+
+        // Fresh status read: active, then inactive (cache is NOT trusted for authenticated callers).
+        _store.SetupSequence(s => s.GetByIdentifierAsync(KnownTenantCode))
+            .ReturnsAsync(Tenant(isActive: true))
+            .ReturnsAsync(Tenant(isActive: false));
+        var active = Post(path, KnownTenantCode, tokenTenant: KnownTenantCode);
+        await Sut().InvokeAsync(active, _store.Object, _cache);
+        Assert.True(_nextCalled);
+        Assert.NotNull(active.Items["CurrentTenant"]);
+
+        _nextCalled = false;
+        var inactive = Post(path, KnownTenantCode, tokenTenant: KnownTenantCode);
+        await Sut().InvokeAsync(inactive, _store.Object, _cache);
+        Assert.False(_nextCalled);
+        Assert.Equal("TENANT_INACTIVE", CodeOf(inactive));
+        _store.Verify(s => s.GetByIdentifierAsync(KnownTenantCode), Times.Exactly(2));
+    }
+
+    [Fact]
+    public async Task C03_LoginSkipAndOtherAnonymousRoutes_Unchanged()
+    {
+        // The pre-existing login skip is untouched; refresh (anonymous) still needs the header.
+        var login = Post("/api/v1/auth/login");
+        await Sut().InvokeAsync(login, _store.Object, _cache);
+        Assert.True(_nextCalled);
+
+        _nextCalled = false;
+        var refresh = Post("/api/v1/auth/refresh");
+        await Sut().InvokeAsync(refresh, _store.Object, _cache);
+        Assert.False(_nextCalled);
+        Assert.Equal("TENANT_HEADER_MISSING", CodeOf(refresh));
+    }
 }

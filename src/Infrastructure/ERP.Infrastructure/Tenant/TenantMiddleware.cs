@@ -42,6 +42,12 @@ namespace ERP.Infrastructure.Tenant;
 /// and a failed lookup refuses the request (503) instead of falling back to the cache.
 /// Unauthenticated requests on non-skipped paths keep using the cache.
 ///
+/// EXCEPTION — ANONYMOUS PASSWORD RECOVERY (R2-DEV-03C):
+/// An anonymous POST to exactly /api/v1/auth/forgot-password or /api/v1/auth/reset-password is
+/// passed through untouched (no header check, no cache, no lookup). AuthService resolves the
+/// tenant from the Master DB and answers missing/unknown/inactive tenants with the same generic
+/// response it gives an unknown account, so the middleware's tenant errors cannot disclose them.
+///
 /// REGISTRATION IN Program.cs:
 /// ============================
 ///   app.UseMiddleware&lt;TenantMiddleware&gt;();  // Add to pipeline
@@ -81,6 +87,20 @@ public class TenantMiddleware
         // Skip tenant resolution for certain paths (health checks, swagger, etc.)
         var path = context.Request.Path.Value?.ToLower() ?? "";
         if (ShouldSkipTenantResolution(path))
+        {
+            await _next(context);
+            return;
+        }
+
+        // R2-DEV-03C: anonymous password recovery is answered uniformly by AuthService, which
+        // resolves the tenant authoritatively from the Master DB itself. The middleware must not
+        // answer first with TENANT_HEADER_MISSING / TENANT_NOT_FOUND / TENANT_INACTIVE — those
+        // would tell an anonymous caller whether a tenant code exists and is active — and it
+        // must not consult its cache either (a warm or cold entry is itself observable in
+        // timing). So these requests pass straight through: no header check, no cache access,
+        // no store lookup, nothing placed in HttpContext.Items. Authenticated identities never
+        // take this branch and keep the full enforcement below (mismatch, fresh lookup, 404/403).
+        if (IsAnonymousPasswordRecoveryRequest(context))
         {
             await _next(context);
             return;
@@ -235,6 +255,37 @@ public class TenantMiddleware
         // Step 6: Call the next middleware in the pipeline
         await _next(context);
     }
+
+    /// <summary>
+    /// R2-DEV-03C — true only for an ANONYMOUS <c>POST</c> to exactly
+    /// <c>/api/v1/auth/forgot-password</c> or <c>/api/v1/auth/reset-password</c>.
+    /// <para>The path is compared whole and case-insensitively (routing is case-insensitive, so
+    /// every casing reaches the same action), allowing only the single trailing <c>/</c> that
+    /// routing also maps to the same action. Anything else — another method, a sub-path, a
+    /// sibling such as <c>forgot-password-x</c> — gets ordinary tenant enforcement.</para>
+    /// <para>An authenticated identity (a validated bearer token) is never exempt.</para>
+    /// </summary>
+    private static bool IsAnonymousPasswordRecoveryRequest(HttpContext context)
+    {
+        if (context.User.Identity?.IsAuthenticated == true)
+            return false;
+
+        if (!HttpMethods.IsPost(context.Request.Method))
+            return false;
+
+        var path = context.Request.Path.Value;
+        if (string.IsNullOrEmpty(path))
+            return false;
+
+        if (path.Length > 1 && path[^1] == '/')
+            path = path[..^1];
+
+        return string.Equals(path, ForgotPasswordPath, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(path, ResetPasswordPath, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private const string ForgotPasswordPath = "/api/v1/auth/forgot-password";
+    private const string ResetPasswordPath = "/api/v1/auth/reset-password";
 
     /// <summary>
     /// Some endpoints don't need tenant resolution (public endpoints).

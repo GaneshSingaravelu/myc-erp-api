@@ -562,29 +562,42 @@ public class AuthService_PasswordRecoveryTests : AuthServiceTestBase
             throw new DbUpdateException("simulated failure before commit", new TimeoutException("simulated"));
         }
 
-        // R2-DEV-03B member; password recovery never opens an explicit transaction.
-        public Task<TResult> ExecuteInTransactionAsync<TResult>(
+        // R2-DEV-03C: issuance runs inside a transaction. The operation runs (tenant lock taken),
+        // its save throws, and the exception propagates — i.e. the transaction rolls back.
+        public async Task<TResult> ExecuteInTransactionAsync<TResult>(
             Func<CancellationToken, Task<MasterTransactionDecision<TResult>>> operation, CancellationToken cancellationToken = default)
-        {
-            Calls++;
-            throw new DbUpdateException("simulated failure before commit", new TimeoutException("simulated"));
-        }
+            => (await operation(cancellationToken)).Result;
     }
 
-    /// <summary>SAVES, then throws — an exception although the write was committed (ambiguous outcome).</summary>
+    /// <summary>
+    /// R2-DEV-03C: the transaction really COMMITS, then the commit is reported as failed —
+    /// MasterCommitOutcomeUnknownException, exactly as MasterUnitOfWork reports a broken COMMIT.
+    /// </summary>
     private sealed class CommitThenThrowUnitOfWork(IMasterUnitOfWork inner) : IMasterUnitOfWork
     {
-        public async Task<int> SaveChangesAsync(CancellationToken cancellationToken = default)
-        {
-            await inner.SaveChangesAsync(cancellationToken);
-            throw new DbUpdateException("simulated: connection lost after commit", new TimeoutException("simulated"));
-        }
+        public Task<int> SaveChangesAsync(CancellationToken cancellationToken = default) => inner.SaveChangesAsync(cancellationToken);
 
-        // R2-DEV-03B member; password recovery never opens an explicit transaction.
-        public Task<TResult> ExecuteInTransactionAsync<TResult>(
+        public async Task<TResult> ExecuteInTransactionAsync<TResult>(
             Func<CancellationToken, Task<MasterTransactionDecision<TResult>>> operation, CancellationToken cancellationToken = default)
-            => inner.ExecuteInTransactionAsync(operation, cancellationToken);
+        {
+            var committed = false;
+            var result = await inner.ExecuteInTransactionAsync(async ct =>
+            {
+                var decision = await operation(ct);
+                committed = decision.ShouldCommit;
+                return decision;
+            }, cancellationToken);
+            if (committed)
+                throw new MasterCommitOutcomeUnknownException(new TimeoutException("simulated: connection lost after commit"));
+            return result;
+        }
     }
+
+    /// <summary>R2-DEV-03C: a mocked unit of work whose transaction simply runs the operation (saves come from the mock).</summary>
+    private static void RunTransactionsInline(Mock<IMasterUnitOfWork> uow) =>
+        uow.Setup(u => u.ExecuteInTransactionAsync(
+                It.IsAny<Func<CancellationToken, Task<MasterTransactionDecision<bool?>>>>(), It.IsAny<CancellationToken>()))
+            .Returns(async (Func<CancellationToken, Task<MasterTransactionDecision<bool?>>> op, CancellationToken ct) => (await op(ct)).Result);
 
     private sealed record LogEntry(Microsoft.Extensions.Logging.LogLevel Level, string Message, Exception? Exception, string State);
 
@@ -641,7 +654,7 @@ public class AuthService_PasswordRecoveryTests : AuthServiceTestBase
         Assert.True((await RedeemAsync(tenant.Code, earlier!)).IsSuccess);
 
         var error = Assert.Single(log.Errors);
-        Assert.Contains("commit outcome UNKNOWN", error.Message);
+        Assert.Contains("failed and was rolled back", error.Message); // R2-DEV-03C: failure before COMMIT = confirmed rollback
         Assert.Contains(user.Id.ToString(), error.Message);
         Assert.Matches("ForgotPassword [0-9a-f]{32} ", error.Message); // per-call operation id
         Assert.IsType<DbUpdateException>(error.Exception);
@@ -677,6 +690,7 @@ public class AuthService_PasswordRecoveryTests : AuthServiceTestBase
 
         var error = Assert.Single(log.Errors);
         Assert.Contains("commit outcome UNKNOWN", error.Message);
+        Assert.IsType<MasterCommitOutcomeUnknownException>(error.Exception);
         AssertNoSecretsLogged(log, earlier, hashBefore, stored.PasswordResetTokenHash, Email, OldPassword);
     }
 
@@ -829,6 +843,7 @@ public class AuthService_PasswordRecoveryTests : AuthServiceTestBase
         var (_, tenant, _, _) = await SeedUserWithRoleAsync();
         var uow = new Mock<IMasterUnitOfWork>();
         uow.Setup(u => u.SaveChangesAsync(It.IsAny<CancellationToken>())).ThrowsAsync(RealSqlClientInvalidOperation());
+        RunTransactionsInline(uow);
         var log = new CapturingLogger();
 
         var result = await BuildService(unitOfWork: uow.Object, logger: log)
@@ -836,7 +851,8 @@ public class AuthService_PasswordRecoveryTests : AuthServiceTestBase
 
         Assert.Equal(new ForgotPasswordResponse(Generic), result.Value);
         EmailServiceMock.Verify(e => e.SendAsync(It.IsAny<EmailMessage>(), It.IsAny<CancellationToken>()), Times.Never);
-        Assert.Contains("commit outcome UNKNOWN", Assert.Single(log.Errors).Message);
+        uow.Verify(u => u.SaveChangesAsync(It.IsAny<CancellationToken>()), Times.Once); // the failure really came from the save
+        Assert.Contains("failed and was rolled back", Assert.Single(log.Errors).Message);
     }
 
     [Fact]
@@ -860,11 +876,13 @@ public class AuthService_PasswordRecoveryTests : AuthServiceTestBase
         var (_, tenant, _, _) = await SeedUserWithRoleAsync();
         var uow = new Mock<IMasterUnitOfWork>();
         uow.Setup(u => u.SaveChangesAsync(It.IsAny<CancellationToken>())).ThrowsAsync(new DbUpdateException("no inner exception"));
+        RunTransactionsInline(uow);
 
         var result = await BuildService(unitOfWork: uow.Object)
             .ForgotPasswordAsync(new ForgotPasswordRequest(Email), tenant.Code, exposeToken: true);
 
         Assert.Equal(new ForgotPasswordResponse(Generic), result.Value);
+        uow.Verify(u => u.SaveChangesAsync(It.IsAny<CancellationToken>()), Times.Once);
     }
 
     /// <summary>Throws from INSIDE a real EF Core SaveChanges once armed (real change tracker).</summary>
@@ -998,5 +1016,305 @@ public class AuthService_PasswordRecoveryTests : AuthServiceTestBase
 
         AssertGenericInvalid(await RedeemAsync(tenantA.Code, tokenA!));
         Assert.True((await RedeemAsync(tenantB.Code, tokenB!)).IsSuccess);
+    }
+
+    // ═════════════════════════════════════════════════════════════════════════
+    // R2-DEV-03C — issuance and redemption under the tenant's shared lock
+    // (InMemory: proves ordering and decisions; real blocking is in RealProvider_PasswordRecoveryConcurrencyTests)
+    // ═════════════════════════════════════════════════════════════════════════
+
+    private AuthService Service(ITenantRepository tenants, IMasterUnitOfWork? unitOfWork = null) =>
+        BuildService(tenants: tenants, unitOfWork: unitOfWork);
+
+    private async Task<UserSession> AddSessionAsync(AppUser user, Tenant tenant)
+    {
+        var s = new UserSession
+        {
+            UserId = user.Id, TenantId = tenant.Id, RefreshTokenHash = Guid.NewGuid().ToString("N"),
+            RefreshTokenExpiry = DateTime.UtcNow.AddDays(7), AccessTokenJti = Guid.NewGuid().ToString(),
+            ExpiresAt = DateTime.UtcNow.AddDays(7), CreatedAt = DateTime.UtcNow,
+        };
+        await Context.Set<UserSession>().AddAsync(s);
+        await Context.SaveChangesAsync();
+        return s;
+    }
+
+    [Theory]
+    [InlineData(false)] // deactivated between the pre-check and the locked re-read
+    [InlineData(null)]  // removed in between
+    public async Task C03_Issuance_LockedReReadSeesTenantGone_NothingStaged_NoEmail_GenericResponse(bool? lockedStatus)
+    {
+        var (user, tenant, _, _) = await SeedUserWithRoleAsync();
+        var earlier = await IssueAsync(tenant.Code);
+        var hashBefore = (await ReloadUserAsync(user.Id)).PasswordResetTokenHash;
+        var tenants = new HookedTenantRepository(new TenantRepository(Context))
+        {
+            SharedLockOverride = () => Task.FromResult(lockedStatus),
+        };
+
+        var prod = await Service(tenants).ForgotPasswordAsync(new ForgotPasswordRequest(Email), tenant.Code, exposeToken: false);
+        var dev = await Service(tenants).ForgotPasswordAsync(new ForgotPasswordRequest(Email), tenant.Code, exposeToken: true);
+
+        Assert.Equal(new ForgotPasswordResponse(Generic), prod.Value);
+        Assert.Equal(new ForgotPasswordResponse(Generic), dev.Value); // not even the dev path returns a token
+        EmailServiceMock.Verify(e => e.SendAsync(It.IsAny<EmailMessage>(), It.IsAny<CancellationToken>()), Times.Never);
+        Assert.Equal(hashBefore, (await ReloadUserAsync(user.Id)).PasswordResetTokenHash);
+        Assert.False(Context.Entry(await Context.Set<AppUser>().SingleAsync(u => u.Id == user.Id))
+            .Property(u => u.PasswordResetTokenHash).IsModified); // nothing staged that a later save could write
+
+        Assert.True((await RedeemAsync(tenant.Code, earlier!)).IsSuccess); // earlier token untouched
+    }
+
+    [Fact]
+    public async Task C03_Issuance_ProtocolOrder_LockFirst_SaveInsideTransaction_EmailAfterCommit()
+    {
+        var (_, tenant, _, _) = await SeedUserWithRoleAsync();
+        var log = new CallLog();
+        EmailServiceMock.Setup(e => e.SendAsync(It.IsAny<EmailMessage>(), It.IsAny<CancellationToken>()))
+            .Callback(() => log.Add("email")).Returns(Task.CompletedTask);
+        var svc = Service(new HookedTenantRepository(new TenantRepository(Context), log),
+            new RecordingUnitOfWork(new MasterUnitOfWork(Context), log));
+
+        await svc.ForgotPasswordAsync(new ForgotPasswordRequest(Email), tenant.Code, exposeToken: false);
+
+        Assert.Equal(["tx:begin", "tenant:lock-shared", "tx:save", "tx:commit-requested", "tx:end", "email"], log.Entries);
+    }
+
+    [Fact]
+    public async Task C03_Issuance_LockFailure_GenericResponse_NothingIssued()
+    {
+        var (user, tenant, _, _) = await SeedUserWithRoleAsync();
+        var tenants = new HookedTenantRepository(new TenantRepository(Context))
+        {
+            SharedLockOverride = () => throw new SimulatedDbException("lock timeout / deadlock victim"),
+        };
+
+        var result = await Service(tenants).ForgotPasswordAsync(new ForgotPasswordRequest(Email), tenant.Code, exposeToken: true);
+
+        Assert.Equal(new ForgotPasswordResponse(Generic), result.Value);
+        Assert.Null((await ReloadUserAsync(user.Id)).PasswordResetTokenHash);
+        EmailServiceMock.Verify(e => e.SendAsync(It.IsAny<EmailMessage>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(null)]
+    public async Task C03_Reset_LockedReReadSeesTenantGone_NothingCommits_TokenNotConsumed(bool? lockedStatus)
+    {
+        var (user, tenant, _, _) = await SeedUserWithRoleAsync();
+        var session = await AddSessionAsync(user, tenant);
+        var token = await IssueAsync(tenant.Code);
+        var before = await ReloadUserAsync(user.Id);
+        var tenants = new HookedTenantRepository(new TenantRepository(Context))
+        {
+            SharedLockOverride = () => Task.FromResult(lockedStatus),
+        };
+
+        var result = await Service(tenants).ResetPasswordAsync(new ResetPasswordRequest(Email, token!, NewPassword), tenant.Code);
+
+        AssertGenericInvalid(result);
+        var after = await ReloadUserAsync(user.Id);
+        Assert.Equal(before.PasswordHash, after.PasswordHash);
+        Assert.Equal(before.SecurityStamp, after.SecurityStamp);
+        Assert.Equal(before.PasswordResetTokenHash, after.PasswordResetTokenHash);
+        Assert.Empty(await Context.Set<UserPasswordHistory>().AsNoTracking().Where(h => h.UserId == user.Id).ToListAsync());
+        var s = await Context.Set<UserSession>().AsNoTracking().SingleAsync(x => x.Id == session.Id);
+        Assert.False(s.IsRevoked);
+        Assert.Equal(0, s.RotationVersion);
+        Assert.DoesNotContain(Context.ChangeTracker.Entries(), e => e.State != EntityState.Unchanged); // nothing staged
+
+        // The tenant was never actually deactivated here, so the same token still works through
+        // the real lock: the refusal consumed nothing.
+        Assert.True((await RedeemAsync(tenant.Code, token!)).IsSuccess);
+    }
+
+    [Fact]
+    public async Task C03_Reset_ProtocolOrder_LockFirst_AllWritesInsideOneTransaction()
+    {
+        var (user, tenant, _, _) = await SeedUserWithRoleAsync();
+        await AddSessionAsync(user, tenant);
+        var token = await IssueAsync(tenant.Code);
+        var log = new CallLog();
+        var svc = Service(new HookedTenantRepository(new TenantRepository(Context), log),
+            new RecordingUnitOfWork(new MasterUnitOfWork(Context), log));
+
+        var result = await svc.ResetPasswordAsync(new ResetPasswordRequest(Email, token!, NewPassword), tenant.Code);
+
+        Assert.True(result.IsSuccess);
+        // R2-DEV-03C follow-up: two saves — the conditional claim of the user row, then the session revocation.
+        Assert.Equal(["tx:begin", "tenant:lock-shared", "tx:save", "tx:save", "tx:commit-requested", "tx:end"], log.Entries);
+        var stored = await ReloadUserAsync(user.Id);
+        Assert.True(BCrypt.Net.BCrypt.Verify(NewPassword, stored.PasswordHash));
+        Assert.Null(stored.PasswordResetTokenHash);                                 // consumed
+        Assert.Single(await Context.Set<UserPasswordHistory>().AsNoTracking().Where(h => h.UserId == user.Id).ToListAsync());
+        Assert.All(await Context.Set<UserSession>().AsNoTracking().Where(x => x.UserId == user.Id).ToListAsync(),
+            x => { Assert.True(x.IsRevoked); Assert.Equal("PasswordReset", x.RevokedReason); });
+    }
+
+    [Fact]
+    public async Task C03_Reset_LockFailure_Propagates_NothingChanged()
+    {
+        var (user, tenant, _, _) = await SeedUserWithRoleAsync();
+        var token = await IssueAsync(tenant.Code);
+        var before = await ReloadUserAsync(user.Id);
+        var tenants = new HookedTenantRepository(new TenantRepository(Context))
+        {
+            SharedLockOverride = () => throw new SimulatedDbException("lock timeout"),
+        };
+
+        await Assert.ThrowsAsync<SimulatedDbException>(() =>
+            Service(tenants).ResetPasswordAsync(new ResetPasswordRequest(Email, token!, NewPassword), tenant.Code));
+
+        var after = await ReloadUserAsync(user.Id);
+        Assert.Equal(before.PasswordHash, after.PasswordHash);
+        Assert.Equal(before.PasswordResetTokenHash, after.PasswordResetTokenHash);
+    }
+
+    [Fact]
+    public async Task C03_Reset_CommitOutcomeUnknown_IsNeverReportedAsSuccess()
+    {
+        var (_, tenant, _, _) = await SeedUserWithRoleAsync();
+        var token = await IssueAsync(tenant.Code);
+
+        await Assert.ThrowsAsync<MasterCommitOutcomeUnknownException>(() =>
+            BuildService(unitOfWork: new CommitThenThrowUnitOfWork(new MasterUnitOfWork(Context)))
+                .ResetPasswordAsync(new ResetPasswordRequest(Email, token!, NewPassword), tenant.Code));
+    }
+
+    [Fact]
+    public async Task C03_Reset_EveryTenantContextAndUnusableToken_ReturnsTheSameGenericError()
+    {
+        var (user, tenant, _, _) = await SeedUserWithRoleAsync();
+        var inactive = await AddTenantAsync("OFF", active: false);
+        await AddMembershipAsync(user, inactive);
+        var other = await AddTenantAsync("BBB");
+        await AddMembershipAsync(user, other);
+        var token = await IssueAsync(tenant.Code);
+
+        foreach (var t in new[] { "", "   ", "no-such-tenant", Guid.NewGuid().ToString(), inactive.Code, inactive.Id.ToString(), other.Code })
+            AssertGenericInvalid(await RedeemAsync(t, token!));   // valid token, wrong/missing/unknown/inactive/cross tenant
+        AssertGenericInvalid(await RedeemAsync(tenant.Code, "unknown-token"));
+        AssertGenericInvalid(await RedeemAsync(tenant.Code, token!, email: "nobody@example.com"));
+
+        // Expired (correct) token through missing/unknown/inactive tenant: generic, not "expired".
+        var u = await Context.Set<AppUser>().SingleAsync(x => x.Id == user.Id);
+        var realExpiry = u.PasswordResetTokenExpiry;
+        u.PasswordResetTokenExpiry = DateTime.UtcNow.AddMinutes(-1);
+        await Context.SaveChangesAsync();
+        foreach (var t in new[] { "", "no-such-tenant", inactive.Code })
+            AssertGenericInvalid(await RedeemAsync(t, token!));
+        u.PasswordResetTokenExpiry = realExpiry;
+        await Context.SaveChangesAsync();
+
+        // Consumed token.
+        Assert.True((await RedeemAsync(tenant.Code, token!)).IsSuccess);
+        AssertGenericInvalid(await RedeemAsync(tenant.Code, token!, newPassword: "Another@789"));
+    }
+
+    // ═════════════════════════════════════════════════════════════════════════
+    // R2-DEV-03C follow-up — single redemption (claim by ConcurrencyStamp) and in-transaction
+    // re-validation. InMemory enforces concurrency tokens but has no locks; real blocking and
+    // contention are proven in RealProvider_PasswordRecoveryConcurrencyTests.
+    // ═════════════════════════════════════════════════════════════════════════
+
+    private MasterDbContext SecondContext()
+    {
+        var cu = new Mock<ICurrentUserService>();
+        cu.SetupGet(c => c.UserId).Returns(Guid.NewGuid().ToString());
+        return new MasterDbContext(new DbContextOptionsBuilder<MasterDbContext>()
+            .UseInMemoryDatabase(InMemoryDatabaseName).AddInterceptors(new AuditableEntityInterceptor(cu.Object)).Options);
+    }
+
+    private AuthService ServiceOver(MasterDbContext ctx, ITenantRepository? tenants = null) => new(
+        new UserRepository(ctx), new UserSessionRepository(ctx), new UserPasswordHistoryRepository(ctx),
+        tenants ?? new TenantRepository(ctx), new MasterUnitOfWork(ctx), TokenServiceMock.Object, TestRefreshTokenHasher,
+        EmailServiceMock.Object, Options.Create(TestJwtSettings), Options.Create(TestRefreshTokenSettings), NullLogger<AuthService>.Instance);
+
+    [Fact]
+    public async Task C03_DoubleRedemption_SameToken_SecondClaimLoses_NothingAppliedTwice()
+    {
+        var (user, tenant, _, _) = await SeedUserWithRoleAsync();
+        await AddSessionAsync(user, tenant);
+        var token = await IssueAsync(tenant.Code);
+        var stampBefore = (await ReloadUserAsync(user.Id)).ConcurrencyStamp;
+        ERP.SharedKernel.Results.Result? winner = null;
+
+        // Request A passes every pre-check, takes the tenant lock, and is held there while
+        // request B — same token — runs to completion. A then tries to claim the row.
+        await using var ctxA = SecondContext();
+        var tenantsA = new HookedTenantRepository(new TenantRepository(ctxA));
+        tenantsA.AfterSharedLock = async () =>
+        {
+            tenantsA.AfterSharedLock = null;
+            await using var ctxB = SecondContext();
+            winner = await ServiceOver(ctxB).ResetPasswordAsync(new ResetPasswordRequest(Email, token!, "Winner@1234"), tenant.Code);
+        };
+
+        var loser = await ServiceOver(ctxA, tenantsA).ResetPasswordAsync(new ResetPasswordRequest(Email, token!, "Loser@1234"), tenant.Code);
+
+        Assert.True(winner!.IsSuccess);
+        AssertGenericInvalid(loser);
+        var stored = await ReloadUserAsync(user.Id);
+        Assert.True(BCrypt.Net.BCrypt.Verify("Winner@1234", stored.PasswordHash)); // the loser wrote nothing
+        Assert.NotEqual(stampBefore, stored.ConcurrencyStamp);
+        Assert.Null(stored.PasswordResetTokenHash);
+        // History: EF InMemory has no transactions, so the loser's rolled-back insert is not undone here;
+        // "exactly one history row" is asserted on SQL Server and PostgreSQL (real-provider suite).
+    }
+
+    [Fact]
+    public async Task C03_Reset_MembershipRevokedAfterPreChecks_RefusedInsideTransaction()
+    {
+        var (user, tenant, _, _) = await SeedUserWithRoleAsync();
+        var token = await IssueAsync(tenant.Code);
+        var before = await ReloadUserAsync(user.Id);
+
+        await using var ctxA = SecondContext();
+        var tenantsA = new HookedTenantRepository(new TenantRepository(ctxA))
+        {
+            AfterSharedLock = async () =>
+            {
+                await using var other = SecondContext();
+                (await other.Set<UserTenant>().SingleAsync(ut => ut.UserId == user.Id && ut.TenantId == tenant.Id)).IsActive = false;
+                await other.SaveChangesAsync();
+            },
+        };
+
+        AssertGenericInvalid(await ServiceOver(ctxA, tenantsA).ResetPasswordAsync(new ResetPasswordRequest(Email, token!, NewPassword), tenant.Code));
+
+        var after = await ReloadUserAsync(user.Id);
+        Assert.Equal(before.PasswordHash, after.PasswordHash);
+        Assert.Equal(before.PasswordResetTokenHash, after.PasswordResetTokenHash);
+        Assert.Equal(before.ConcurrencyStamp, after.ConcurrencyStamp);
+        Assert.Empty(await Context.Set<UserPasswordHistory>().AsNoTracking().Where(h => h.UserId == user.Id).ToListAsync());
+    }
+
+    [Fact]
+    public async Task C03_Reset_SuccessRotatesConcurrencyStamp_IssuanceDoesNot()
+    {
+        var (user, tenant, _, _) = await SeedUserWithRoleAsync();
+        var s0 = (await ReloadUserAsync(user.Id)).ConcurrencyStamp;
+        var token = await IssueAsync(tenant.Code);
+        Assert.Equal(s0, (await ReloadUserAsync(user.Id)).ConcurrencyStamp); // anonymous issuance never rotates it
+
+        Assert.True((await RedeemAsync(tenant.Code, token!)).IsSuccess);
+        Assert.NotEqual(s0, (await ReloadUserAsync(user.Id)).ConcurrencyStamp);
+    }
+
+    [Fact]
+    public async Task C03_ExpiredTokenClear_LosingToAConcurrentClaim_StillAnswersExpired()
+    {
+        var (user, tenant, _, _) = await SeedUserWithRoleAsync();
+        var token = await IssueAsync(tenant.Code);
+        var u = await Context.Set<AppUser>().SingleAsync(x => x.Id == user.Id);
+        u.PasswordResetTokenExpiry = DateTime.UtcNow.AddMinutes(-1);
+        await Context.SaveChangesAsync();
+        var uow = new Mock<IMasterUnitOfWork>();
+        uow.Setup(x => x.SaveChangesAsync(It.IsAny<CancellationToken>())).ThrowsAsync(new DbUpdateConcurrencyException("row claimed concurrently"));
+
+        var result = await BuildService(unitOfWork: uow.Object).ResetPasswordAsync(new ResetPasswordRequest(Email, token!, NewPassword), tenant.Code);
+
+        Assert.True(result.IsFailure);
+        Assert.Equal("Auth.ResetTokenExpired", result.Error.Code);
     }
 }
