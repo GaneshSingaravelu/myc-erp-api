@@ -52,6 +52,27 @@ public sealed class UserSessionRepository : IUserSessionRepository
             await _context.Entry(session).ReloadAsync(cancellationToken);
     }
 
+    public Task<int> RevokeAllForTenantAsync(Guid tenantId, string reason, DateTime nowUtc, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(reason);
+
+        if (_context.Database.ProviderName is "Microsoft.EntityFrameworkCore.SqlServer" or "Npgsql.EntityFrameworkCore.PostgreSQL"
+            && _context.Database.CurrentTransaction is null)
+            throw new InvalidOperationException("Tenant-wide session revocation must run inside a Master DB transaction.");
+
+        // One set-based statement: every live row of this tenant, whoever owns it and whatever
+        // its RotationVersion. A per-row optimistic loop could miss rows rotated mid-loop; this
+        // cannot, because concurrent rotations of this tenant are blocked by the tenant lock.
+        return _context.Set<UserSession>()
+            .Where(s => s.TenantId == tenantId && !s.IsRevoked)
+            .ExecuteUpdateAsync(set => set
+                .SetProperty(s => s.IsRevoked, true)
+                .SetProperty(s => s.RevokedAt, nowUtc)
+                .SetProperty(s => s.RevokedReason, reason)
+                .SetProperty(s => s.RotationVersion, s => s.RotationVersion + 1),
+                cancellationToken);
+    }
+
     public async Task AddConsumedAsync(ConsumedRefreshToken consumed, CancellationToken cancellationToken = default)
         => await _context.Set<ConsumedRefreshToken>().AddAsync(consumed, cancellationToken);
 

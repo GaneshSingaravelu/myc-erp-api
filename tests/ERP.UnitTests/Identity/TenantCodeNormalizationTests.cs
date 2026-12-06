@@ -4,6 +4,7 @@ using System.Text.Json;
 using ERP.Application.Abstractions.Identity.Contracts;
 using ERP.Application.Abstractions.MultiTenancy;
 using ERP.Identity.Entities;
+using ERP.Identity.Persistence;
 using ERP.Identity.Seed;
 using ERP.Identity.Services;
 using ERP.Infrastructure.Tenant;
@@ -341,7 +342,7 @@ public class TenantCodeCreatePathTests : IdentityServiceTestBase
 
     public TenantCodeCreatePathTests()
         => _sut = new TenantManagementService(
-            Tenants, UnitOfWork, TenantProvider, NullLogger<TenantManagementService>.Instance);
+            Tenants, new UserSessionRepository(Context), UnitOfWork, TenantProvider, NullLogger<TenantManagementService>.Instance);
 
     private static CreateTenantRequest Request(string code)
         => new(code, "Acme Industries", "Server=(local);Database=ERP_Acme", "SqlServer");

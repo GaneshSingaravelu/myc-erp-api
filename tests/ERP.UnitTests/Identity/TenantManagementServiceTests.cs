@@ -1,5 +1,6 @@
 using ERP.Application.Abstractions.Identity.Contracts;
 using ERP.Identity.Entities;
+using ERP.Identity.Persistence;
 using ERP.Identity.Services;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -21,6 +22,7 @@ public class TenantManagementServiceTests : IdentityServiceTestBase
         // SetCurrentTenant, so any test exercising GetByIdAsync must align the context.
         _sut = new TenantManagementService(
             Tenants,
+            new UserSessionRepository(Context),
             UnitOfWork,
             TenantProvider,
             NullLogger<TenantManagementService>.Instance);
@@ -192,27 +194,10 @@ public class TenantManagementServiceTests : IdentityServiceTestBase
     }
 
     // ── DeactivateAsync ──
-
-    [Fact]
-    public async Task Deactivate_WhenNotFound_ReturnsNotFound()
-    {
-        var result = await _sut.DeactivateAsync(Guid.NewGuid());
-
-        Assert.True(result.IsFailure);
-        Assert.Equal("Tenant.NotFound", result.Error.Code);
-    }
-
-    [Fact]
-    public async Task Deactivate_FlipsIsActiveWithoutSoftDelete()
-    {
-        var tenant = await PersistAsync(CreateTestTenant("ACME"));
-
-        var result = await _sut.DeactivateAsync(tenant.Id);
-
-        Assert.True(result.IsSuccess);
-        // Deactivation is just a flag flip — the row stays in place (Tenant inherits
-        // BaseEntity, not AuditableEntity, so there's no IsDeleted to assert against).
-        var stored = await Context.Set<Tenant>().FirstAsync(t => t.Id == tenant.Id);
-        Assert.False(stored.IsActive);
-    }
+    //
+    // R2-DEV-03B: DeactivateAsync now runs set-based UPDATEs inside an explicit transaction,
+    // which the EF InMemory provider cannot execute. Its tests (including the former
+    // Deactivate_WhenNotFound_ReturnsNotFound and Deactivate_FlipsIsActiveWithoutSoftDelete)
+    // moved to TenantDeactivationRevocationTests (SQLite, relational) and to the real
+    // SQL Server / PostgreSQL suite RealProvider_TenantDeactivationTests.
 }

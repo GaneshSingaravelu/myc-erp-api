@@ -53,6 +53,11 @@ public class AuthController_PasswordRecoveryPipelineTests : IDisposable
     {
         public Task<int> SaveChangesAsync(CancellationToken cancellationToken = default) =>
             throw new DbUpdateException("simulated save failure", new TimeoutException("simulated"));
+
+        // R2-DEV-03B member: every transaction fails before commit, too.
+        public Task<TResult> ExecuteInTransactionAsync<TResult>(
+            Func<CancellationToken, Task<MasterTransactionDecision<TResult>>> operation, CancellationToken cancellationToken = default) =>
+            throw new DbUpdateException("simulated save failure", new TimeoutException("simulated"));
     }
 
     private AuthController_PasswordRecoveryPipelineTests(string environmentName, bool failSaves = false)

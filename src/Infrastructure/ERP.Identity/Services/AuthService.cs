@@ -47,6 +47,14 @@ namespace ERP.Identity.Services;
 /// - Access tokens are validated against the database on every request (no JTI cache), so a
 ///   revocation on one instance is effective on all instances immediately.
 ///
+/// R2-DEV-03B — TENANT DEACTIVATION vs SESSION ISSUANCE:
+/// - Login inserts its session, and refresh commits its rotation, inside one transaction that
+///   first takes a SHARED lock on the tenant row and re-reads IsActive from the database.
+///   Tenant deactivation takes the EXCLUSIVE lock (TenantManagementService.DeactivateAsync), so
+///   no session can be issued or rotated "around" a deactivation: either it commits before the
+///   deactivation (and is then revoked by it) or it sees the tenant inactive and issues nothing.
+/// - Lock order everywhere: Tenants row → UserSessions rows.
+///
 /// PERSISTENCE BOUNDARY:
 /// ======================
 /// AuthService talks to the database ONLY through the repository abstractions
@@ -222,6 +230,7 @@ public class AuthService : IAuthService
 
         // Step 6: Generate tokens — JTI must match between token and session for revocation checks.
         // Token claim always uses tenant Code (human-readable), regardless of how the caller addressed it.
+        // Generated BEFORE the transaction below so the tenant lock is held only for database work.
         var jti = Guid.NewGuid().ToString();
         var refreshToken = _tokenService.GenerateRefreshToken();
         var accessToken = _tokenService.GenerateAccessToken(user, roles, permissions, resolvedTenant.Code, jti);
@@ -239,9 +248,39 @@ public class AuthService : IAuthService
             CreatedAt = DateTime.UtcNow
         };
 
-        await _sessions.AddAsync(session);
-        user.LastLoginAt = DateTime.UtcNow;
-        await _unitOfWork.SaveChangesAsync();
+        // Step 8 — R2-DEV-03B: issue the session UNDER THE TENANT'S SHARED LOCK. The status read
+        // in step 4c can be stale by the time the session is written; a deactivation committing
+        // in between would otherwise miss this session (it revokes what exists when it runs) and
+        // leave it alive. Inside the transaction the tenant row is locked first and its status
+        // re-read from the database; the session is inserted only if it is still active, and the
+        // lock is held until the insert commits. A concurrent deactivation therefore either
+        // commits first (this reads inactive and issues nothing) or waits for this commit and
+        // then revokes the new session with all the others. No tokens are returned unless the
+        // commit is confirmed: a commit failure surfaces as MasterCommitOutcomeUnknownException
+        // and any other database failure propagates — fail closed, as before.
+        var lockedStatus = await _unitOfWork.ExecuteInTransactionAsync<bool?>(async ct =>
+        {
+            var active = await _tenants.LockActiveStatusForSessionAsync(resolvedTenant.Id, ct);
+            if (active != true)
+                return MasterTransactionDecision<bool?>.Rollback(active);
+
+            await _sessions.AddAsync(session, ct);
+            user.LastLoginAt = DateTime.UtcNow;
+            await _unitOfWork.SaveChangesAsync(ct);
+            return MasterTransactionDecision<bool?>.Commit(true);
+        });
+
+        if (lockedStatus is null)
+        {
+            _logger.LogWarning("Login failed: tenant '{TenantCode}' no longer exists", resolvedTenant.Code);
+            return Result.Failure<LoginResponse>(Error.Validation("Auth.InvalidTenant", "Tenant not found."));
+        }
+
+        if (lockedStatus is false)
+        {
+            _logger.LogWarning("Login denied: tenant '{TenantCode}' was deactivated before the session was issued", resolvedTenant.Code);
+            return Result.Failure<LoginResponse>(Error.Validation("Auth.TenantInactive", "Tenant account is inactive. Contact administrator."));
+        }
 
         _logger.LogInformation("User '{UserName}' logged in successfully for tenant '{TenantId}'", user.UserName, resolvedTenant.Code);
 
@@ -372,12 +411,12 @@ public class AuthService : IAuthService
         }
 
         // SECURITY: The session's tenant must still exist and be active. Read from the
-        // database on every refresh so a deactivation takes effect at the next refresh,
-        // independent of TenantMiddleware's cached TenantInfo. When a refresh request reaches
-        // this check while the session's tenant is missing or inactive, THAT session is revoked,
-        // so re-activating the tenant later does not revive it. Deactivation itself does not
-        // revoke sessions: a session that is not refreshed while the tenant is inactive stays
-        // un-revoked and can be refreshed again if the tenant is re-activated.
+        // database on every refresh, independent of TenantMiddleware's cached TenantInfo. When a
+        // refresh reaches this check while the session's tenant is missing or inactive, THAT
+        // session is revoked, so re-activating the tenant later does not revive it.
+        // R2-DEV-03B: TenantManagementService.DeactivateAsync now revokes every session of the
+        // tenant atomically with the status change, so this is a fast-path rejection; the
+        // authoritative re-check happens under the tenant lock just before the rotation commits.
         var sessionTenant = await _tenants.GetByIdAsync(session.TenantId);
         if (sessionTenant is null || !sessionTenant.IsActive)
         {
@@ -431,46 +470,72 @@ public class AuthService : IAuthService
         var newRefreshToken = _tokenService.GenerateRefreshToken();
 
         // R2-DEV-03A — ATOMIC ROTATION.
-        // The consumed-token record and the session update are committed by ONE SaveChanges
-        // (one transaction). The session UPDATE carries "AND RotationVersion = @consumedVersion"
-        // (concurrency token), so when two requests race on the same token exactly one UPDATE
-        // matches; the loser gets a concurrency conflict, its transaction (history insert
-        // included) rolls back, and it overwrites nothing. The unique TokenHash index on the
-        // history table is a second guard against recording one token twice.
+        // The consumed-token record and the session update are committed by ONE transaction.
+        // The session UPDATE carries "AND RotationVersion = @consumedVersion" (concurrency
+        // token), so when two requests race on the same token exactly one UPDATE matches; the
+        // loser gets a concurrency conflict, its transaction (history insert included) rolls
+        // back, and it overwrites nothing. The unique TokenHash index on the history table is a
+        // second guard against recording one token twice.
+        //
+        // R2-DEV-03B — ROTATION UNDER THE TENANT'S SHARED LOCK.
+        // The tenant status checked above can be stale by commit time. Inside the transaction
+        // the tenant row is locked FIRST (same protocol and order as login and deactivation) and
+        // its status re-read; nothing is staged until it is confirmed active, and the lock is
+        // held until the rotation commits. A concurrent deactivation therefore either commits
+        // first — this reads inactive, issues nothing, and (as it bumped RotationVersion) the
+        // session could not be rotated anyway — or waits for this commit and then revokes the
+        // freshly rotated session together with every other session of the tenant, so the new
+        // pair is dead on arrival on every instance.
         var consumedVersion = session.RotationVersion;
-        await _sessions.AddConsumedAsync(new ConsumedRefreshToken
-        {
-            SessionId = session.Id,
-            UserId = session.UserId,
-            TokenHash = presentedHash,
-            AccessTokenJti = session.AccessTokenJti, // the pair being consumed
-            RotationVersion = consumedVersion,
-            ConsumedAt = now,
-            RetainUntil = session.ExpiresAt, // live sessions never lose their history
-        });
-
-        // Update session with new tokens (refresh token expiry extends, but absolute ExpiresAt does NOT).
-        // The old access token is rejected immediately: OnTokenValidated reads AccessTokenJti fresh.
-        session.RefreshTokenHash = _refreshTokenHasher.Hash(newRefreshToken);
-        session.RefreshTokenExpiry = now.AddDays(_jwtSettings.RefreshTokenExpirationDays);
-        session.AccessTokenJti = newJti;
-        session.LastAccessedAt = now;
-        session.RotationVersion = consumedVersion + 1;
+        RotationOutcome outcome;
 
         try
         {
-            await _unitOfWork.SaveChangesAsync();
+            outcome = await _unitOfWork.ExecuteInTransactionAsync(async ct =>
+            {
+                var active = await _tenants.LockActiveStatusForSessionAsync(session.TenantId, ct);
+                if (active != true)
+                {
+                    // Revoke within the same transaction (a 03B deactivation has normally done so
+                    // already; this covers a tenant made inactive by any other means).
+                    await SaveRevokingSessionsAsync([session], "TenantInactive", now);
+                    return MasterTransactionDecision<RotationOutcome>.Commit(RotationOutcome.TenantInactive);
+                }
+
+                await _sessions.AddConsumedAsync(new ConsumedRefreshToken
+                {
+                    SessionId = session.Id,
+                    UserId = session.UserId,
+                    TokenHash = presentedHash,
+                    AccessTokenJti = session.AccessTokenJti, // the pair being consumed
+                    RotationVersion = consumedVersion,
+                    ConsumedAt = now,
+                    RetainUntil = session.ExpiresAt, // live sessions never lose their history
+                }, ct);
+
+                // Update session with new tokens (refresh token expiry extends, but absolute ExpiresAt does NOT).
+                // The old access token is rejected immediately: OnTokenValidated reads AccessTokenJti fresh.
+                session.RefreshTokenHash = _refreshTokenHasher.Hash(newRefreshToken);
+                session.RefreshTokenExpiry = now.AddDays(_jwtSettings.RefreshTokenExpirationDays);
+                session.AccessTokenJti = newJti;
+                session.LastAccessedAt = now;
+                session.RotationVersion = consumedVersion + 1;
+
+                try
+                {
+                    await _unitOfWork.SaveChangesAsync(ct);
+                }
+                catch (Exception ex) when (IsConcurrencyConflict(ex))
+                {
+                    // Lost the race (another refresh rotated it, or a revocation landed first).
+                    // The transaction is rolled back; no credentials are issued.
+                    return MasterTransactionDecision<RotationOutcome>.Rollback(RotationOutcome.LostRace);
+                }
+
+                return MasterTransactionDecision<RotationOutcome>.Commit(RotationOutcome.Rotated);
+            });
         }
-        catch (Exception ex) when (IsConcurrencyConflict(ex))
-        {
-            // Lost the race (another refresh rotated it, or a revocation landed first). Nothing
-            // was written; no credentials are issued.
-            _logger.LogWarning(
-                "Refresh for user {UserId} lost a concurrent update on session {SessionId} (version {Version}); no tokens issued",
-                userId, session.Id, consumedVersion);
-            return InvalidRefreshToken();
-        }
-        catch (Exception ex) when (IsExpectedDatabaseFailure(ex))
+        catch (MasterCommitOutcomeUnknownException ex)
         {
             // Commit outcome UNKNOWN: the rotation may or may not have been applied. The new
             // pair is discarded and never returned; the request is not retried. If it did commit,
@@ -479,6 +544,31 @@ public class AuthService : IAuthService
                 "Refresh for user {UserId} on session {SessionId}: rotation not confirmed (commit outcome unknown); no tokens issued",
                 userId, session.Id);
             return InvalidRefreshToken();
+        }
+        catch (Exception ex) when (IsExpectedDatabaseFailure(ex))
+        {
+            // Failed before commit (lock, history insert, session update): rolled back, nothing
+            // applied. Fail closed — no credentials are issued.
+            _logger.LogError(ex,
+                "Refresh for user {UserId} on session {SessionId}: rotation failed and was rolled back; no tokens issued",
+                userId, session.Id);
+            return InvalidRefreshToken();
+        }
+
+        if (outcome == RotationOutcome.LostRace)
+        {
+            _logger.LogWarning(
+                "Refresh for user {UserId} lost a concurrent update on session {SessionId} (version {Version}); no tokens issued",
+                userId, session.Id, consumedVersion);
+            return InvalidRefreshToken();
+        }
+
+        if (outcome == RotationOutcome.TenantInactive)
+        {
+            _logger.LogWarning(
+                "Refresh rejected for user {UserId}: tenant {TenantId} was deactivated before the rotation committed; session revoked",
+                userId, session.TenantId);
+            return Result.Failure<LoginResponse>(Error.Validation("Auth.TenantInactive", "Tenant account is inactive. Contact administrator."));
         }
 
         // Only reached after a confirmed commit.
@@ -863,6 +953,14 @@ public class AuthService : IAuthService
         return Guid.TryParse(tenantId, out var id)
             ? await _tenants.GetByIdAsync(id)
             : await _tenants.GetByCodeAsync(tenantId);
+    }
+
+    /// <summary>R2-DEV-03B — how the locked rotation transaction in RefreshTokenAsync ended.</summary>
+    private enum RotationOutcome
+    {
+        Rotated,
+        LostRace,
+        TenantInactive,
     }
 
     private static Result<LoginResponse> InvalidRefreshToken() =>
