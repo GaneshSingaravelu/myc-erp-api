@@ -657,9 +657,10 @@ public class AuthService : IAuthService
     /// account from a missing or inactive membership.
     ///
     /// R2-DEV-02B-3A C1 — PERSISTENCE AND DELIVERY FAILURES:
-    /// A database failure while SAVING the token also returns the generic response. Its commit
-    /// outcome is treated as UNKNOWN (an exception from SaveChanges does not prove the write was
-    /// rolled back), so the plaintext token is discarded: it is never emailed and never returned.
+    /// A database failure while SAVING the token also returns the generic response. Since
+    /// R2-DEV-03C the save runs in a transaction: a failure before COMMIT is rolled back (nothing
+    /// stored); a failure of the COMMIT itself leaves the outcome UNKNOWN. Either way the
+    /// plaintext token is discarded: it is never emailed and never returned.
     /// A token that did get stored without being delivered cannot be used — nobody holds its
     /// plaintext — and expires in 15 minutes, but it may have replaced an earlier outstanding
     /// token (single token per user). An email failure AFTER a successful save keeps the
@@ -669,6 +670,12 @@ public class AuthService : IAuthService
     ///
     /// Logs never contain the plaintext token, its hash, passwords or connection strings; the
     /// user is identified by Id, not email.
+    ///
+    /// R2-DEV-03C — ANONYMOUS, TENANT-UNIFORM ENTRY + LOCKED ISSUANCE:
+    /// TenantMiddleware no longer screens anonymous calls to this route, so a missing, unknown or
+    /// inactive X-Tenant-Id reaches this method and gets the same generic success as an unknown
+    /// account. The token is written inside a transaction holding the tenant's SHARED lock (the
+    /// R2-DEV-03B protocol), so no token can be issued after a deactivation has committed.
     /// </summary>
     public async Task<Result<ForgotPasswordResponse>> ForgotPasswordAsync(
         ForgotPasswordRequest request, string tenantId, bool exposeToken = false)
@@ -724,16 +731,34 @@ public class AuthService : IAuthService
         var plainToken = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32))
             .Replace('+', '-').Replace('/', '_').TrimEnd('='); // base64url-safe
 
+        // R2-DEV-03C — ISSUE THE TOKEN UNDER THE TENANT'S SHARED LOCK (R2-DEV-03B protocol).
+        // The status read above can be stale by the time the token is written. Inside one
+        // transaction the tenant row is locked FIRST and IsActive re-read from the database; the
+        // token is staged and saved only if the tenant is still active, and the lock is held until
+        // that commit. A concurrent deactivation (exclusive lock) therefore either commits first —
+        // this reads inactive and issues nothing — or waits for this commit; a token that commits
+        // first is then dead on arrival, because redemption re-checks the tenant under the same
+        // lock (ResetPasswordAsync). Nothing is staged on a refusal, so nothing can leak into a
+        // later save.
+        //
         // One token per user (single hash/expiry columns): issuing replaces any earlier token,
         // including one issued through another tenant.
-        user.PasswordResetTokenHash = ComputeResetTokenHash(tenant.Id, plainToken);
-        user.PasswordResetTokenExpiry = DateTime.UtcNow.AddMinutes(15);
-
+        bool? lockedActive;
         try
         {
-            await _unitOfWork.SaveChangesAsync();
+            lockedActive = await _unitOfWork.ExecuteInTransactionAsync<bool?>(async ct =>
+            {
+                var active = await _tenants.LockActiveStatusForSessionAsync(tenant.Id, ct);
+                if (active != true)
+                    return MasterTransactionDecision<bool?>.Rollback(active);
+
+                user.PasswordResetTokenHash = ComputeResetTokenHash(tenant.Id, plainToken);
+                user.PasswordResetTokenExpiry = DateTime.UtcNow.AddMinutes(15);
+                await _unitOfWork.SaveChangesAsync(ct);
+                return MasterTransactionDecision<bool?>.Commit(true);
+            });
         }
-        catch (Exception ex) when (IsExpectedDatabaseFailure(ex))
+        catch (MasterCommitOutcomeUnknownException ex)
         {
             // COMMIT OUTCOME UNKNOWN. The write may have been applied (e.g. the connection broke
             // after the server committed) or not. Either way the plaintext is discarded here and
@@ -744,10 +769,26 @@ public class AuthService : IAuthService
             // anything — and if anything later in this scope did save, it would write the OLD
             // hash back, which could revive an earlier token that was redeemed in the meantime.
             // Left as is, a later save could only write this NEW, undelivered (unusable) hash.
-
             _logger.LogError(ex,
                 "ForgotPassword {OperationId} (trace {TraceId}): saving the reset token for user {UserId} in tenant {TenantCode} failed; commit outcome UNKNOWN (the token may or may not be stored, and may have replaced an earlier one). Token discarded and not delivered; generic response returned",
                 operationId, traceId, user.Id, tenant.Code);
+            return generic;
+        }
+        catch (Exception ex) when (IsExpectedDatabaseFailure(ex))
+        {
+            // Failed before commit (tenant lock, or the token save): the transaction was rolled
+            // back, so nothing was stored. Same generic response; the plaintext is discarded.
+            _logger.LogError(ex,
+                "ForgotPassword {OperationId} (trace {TraceId}): saving the reset token for user {UserId} in tenant {TenantCode} failed and was rolled back. Token discarded and not delivered; generic response returned",
+                operationId, traceId, user.Id, tenant.Code);
+            return generic;
+        }
+
+        if (lockedActive != true)
+        {
+            _logger.LogInformation(
+                "ForgotPassword {OperationId}: tenant {TenantCode} was deactivated or removed before the token was issued; no token issued (not disclosed to caller)",
+                operationId, tenant.Code);
             return generic;
         }
 
@@ -844,6 +885,11 @@ public class AuthService : IAuthService
     /// holds the correct token can learn that it expired; anyone else gets the generic
     /// invalid-token error whatever the account's state. A Master DB failure propagates and
     /// the reset does not happen (fail closed).
+    ///
+    /// R2-DEV-03C — a missing, unknown or inactive X-Tenant-Id now reaches this method for
+    /// anonymous callers (TenantMiddleware passes them through) and gets the same generic
+    /// invalid-token error. The reset commits inside a transaction holding the tenant's SHARED
+    /// lock and re-reading IsActive, so it can never commit after a tenant deactivation.
     /// </summary>
     public async Task<Result> ResetPasswordAsync(ResetPasswordRequest request, string tenantId)
     {
@@ -872,7 +918,15 @@ public class AuthService : IAuthService
             // Clear the expired token
             user.PasswordResetTokenHash = null;
             user.PasswordResetTokenExpiry = null;
-            await _unitOfWork.SaveChangesAsync();
+            try
+            {
+                await _unitOfWork.SaveChangesAsync();
+            }
+            catch (Exception ex) when (IsConcurrencyConflict(ex))
+            {
+                // R2-DEV-03C: a concurrent redemption claimed the row (rotated its stamp) first.
+                // Nothing to clear any more; the answer to this caller is unchanged.
+            }
             return Result.Failure(Error.Validation("Auth.ResetTokenExpired", "Password reset token has expired. Please request a new one."));
         }
 
@@ -891,26 +945,99 @@ public class AuthService : IAuthService
         if (BCrypt.Net.BCrypt.Verify(request.NewPassword, user.PasswordHash))
             return Result.Failure(Error.Validation("Auth.PasswordReused", "New password cannot be the same as the current password."));
 
-        // Archive old password
-        await _passwordHistory.AddAsync(new UserPasswordHistory
+        // Hashed BEFORE the transaction below so the tenant lock is held only for database work.
+        var newPasswordHash = BCrypt.Net.BCrypt.HashPassword(request.NewPassword);
+        var now = DateTime.UtcNow;
+        var revokedCount = 0;
+
+        // R2-DEV-03C — COMMIT THE RESET UNDER THE TENANT'S SHARED LOCK (R2-DEV-03B protocol).
+        // Every check above can be stale by commit time. Inside one transaction the tenant row is
+        // locked FIRST and IsActive re-read from the database; the password change, history entry,
+        // token consumption and session revocation are staged only if the tenant is still active,
+        // and the lock is held until they commit. A concurrent deactivation (exclusive lock)
+        // therefore either commits first — this reads inactive and changes nothing, so the reset
+        // can never commit after the deactivation — or waits for this commit. Lock order is
+        // Tenants → Users/UserPasswordHistory → UserSessions, consistent with login, refresh and
+        // deactivation (Tenants → UserSessions), so no cycle can form on the Tenants row. The
+        // reset revokes the user's sessions in EVERY tenant while holding only this tenant's
+        // lock, so — exactly as ChangePasswordAsync already does — it can still meet another
+        // tenant's deactivation on UserSessions rows in opposite order; the database then picks a
+        // deadlock victim and that side rolls back as a whole (fail closed, nothing half-applied). A database
+        // failure propagates (fail closed, as before); a commit failure surfaces as
+        // MasterCommitOutcomeUnknownException and is never reported as success.
+        //
+        // R2-DEV-03C — SINGLE REDEMPTION (database-enforced). The token checks above ran on a
+        // snapshot of the user row, outside any transaction, so two concurrent requests holding
+        // the same token could both pass them. Inside the transaction, after the tenant lock:
+        //  1. The token (hash + tenant binding + expiry) and eligibility (user active, ACTIVE
+        //     membership — re-read from the database) are checked again.
+        //  2. The user row is CLAIMED by a save that also rotates AppUser.ConcurrencyStamp. EF
+        //     Core issues that UPDATE with "WHERE ConcurrencyStamp = <value in the snapshot>", so
+        //     the database applies it only if no other redemption has rotated the stamp since the
+        //     snapshot the token was verified against. A concurrent redeemer blocks on the row
+        //     lock, then matches 0 rows (SQL Server and PostgreSQL both re-evaluate the predicate
+        //     against the committed row), gets a concurrency conflict, rolls back and receives the
+        //     generic invalid-token error. Exactly one redemption can commit.
+        //  3. Only then are the sessions revoked (lock order Tenants → Users → UserSessions).
+        // The claim is the FIRST write in the transaction, so a losing redeemer holds no
+        // UserSessions locks while it waits on the user row.
+        var outcome = await _unitOfWork.ExecuteInTransactionAsync(async ct =>
         {
-            UserId = user.Id,
-            PasswordHash = user.PasswordHash,
-            ChangedAt = DateTime.UtcNow
+            var active = await _tenants.LockActiveStatusForSessionAsync(tenant.Id, ct);
+            if (active != true)
+                return MasterTransactionDecision<ResetOutcome>.Rollback(ResetOutcome.TenantInactive);
+
+            if (!user.IsActive
+                || user.PasswordResetTokenHash is null
+                || user.PasswordResetTokenExpiry is null
+                || !ResetTokenMatches(user.PasswordResetTokenHash, tenant.Id, request.Token)
+                || user.PasswordResetTokenExpiry < DateTime.UtcNow
+                || !await _users.IsAssignedToTenantAsync(user.Id, tenant.Id, ct))
+                return MasterTransactionDecision<ResetOutcome>.Rollback(ResetOutcome.NoLongerEligible);
+
+            // Archive old password
+            await _passwordHistory.AddAsync(new UserPasswordHistory
+            {
+                UserId = user.Id,
+                PasswordHash = user.PasswordHash,
+                ChangedAt = now
+            }, ct);
+
+            user.PasswordHash = newPasswordHash;
+            user.LastPasswordChangedAt = now;
+            user.SecurityStamp = Guid.NewGuid().ToString();
+            user.MustChangePassword = false;
+            user.PasswordResetTokenHash = null;
+            user.PasswordResetTokenExpiry = null;
+            user.ConcurrencyStamp = Guid.NewGuid().ToString(); // the claim: conditional on the snapshot's stamp
+
+            try
+            {
+                await _unitOfWork.SaveChangesAsync(ct);
+            }
+            catch (Exception ex) when (IsConcurrencyConflict(ex))
+            {
+                // Another redemption committed first (it rotated the stamp). This one is rolled
+                // back — history entry included — and changes nothing.
+                return MasterTransactionDecision<ResetOutcome>.Rollback(ResetOutcome.LostRace);
+            }
+
+            // Revoke all sessions — password changed outside of normal flow
+            var activeSessions = await _sessions.GetActiveSessionsForUserAsync(user.Id, ct);
+            await SaveRevokingSessionsAsync(activeSessions, "PasswordReset", now);
+            revokedCount = activeSessions.Count;
+            return MasterTransactionDecision<ResetOutcome>.Commit(ResetOutcome.Completed);
         });
 
-        user.PasswordHash = BCrypt.Net.BCrypt.HashPassword(request.NewPassword);
-        user.LastPasswordChangedAt = DateTime.UtcNow;
-        user.SecurityStamp = Guid.NewGuid().ToString();
-        user.MustChangePassword = false;
-        user.PasswordResetTokenHash = null;
-        user.PasswordResetTokenExpiry = null;
+        if (outcome != ResetOutcome.Completed)
+        {
+            _logger.LogWarning(
+                "ResetPassword: reset for user {UserId} in tenant {TenantCode} not committed ({Outcome}); nothing changed",
+                user.Id, tenant.Code, outcome);
+            return invalid;
+        }
 
-        // Revoke all sessions — password changed outside of normal flow
-        var activeSessions = await _sessions.GetActiveSessionsForUserAsync(user.Id);
-        await SaveRevokingSessionsAsync(activeSessions, "PasswordReset", DateTime.UtcNow);
-
-        _logger.LogInformation("Password reset for user {UserId}. {SessionCount} sessions revoked.", user.Id, activeSessions.Count);
+        _logger.LogInformation("Password reset for user {UserId}. {SessionCount} sessions revoked.", user.Id, revokedCount);
         return Result.Success();
     }
 
@@ -953,6 +1080,15 @@ public class AuthService : IAuthService
         return Guid.TryParse(tenantId, out var id)
             ? await _tenants.GetByIdAsync(id)
             : await _tenants.GetByCodeAsync(tenantId);
+    }
+
+    /// <summary>R2-DEV-03C — how the locked reset transaction in ResetPasswordAsync ended.</summary>
+    private enum ResetOutcome
+    {
+        Completed,
+        TenantInactive,
+        NoLongerEligible,
+        LostRace,
     }
 
     /// <summary>R2-DEV-03B — how the locked rotation transaction in RefreshTokenAsync ended.</summary>

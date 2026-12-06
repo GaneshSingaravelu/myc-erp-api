@@ -133,10 +133,12 @@ public class AuthController_PasswordRecoveryPipelineTests : IDisposable
         public JsonElement Json => JsonDocument.Parse(Body).RootElement;
     }
 
-    private async Task<Response> PostAsync(string path, object body, string? tenantHeader)
+    private async Task<Response> PostAsync(string path, object body, string? tenantHeader, System.Security.Claims.ClaimsPrincipal? user = null)
     {
         using var scope = _root.CreateScope();
         var context = new DefaultHttpContext { RequestServices = scope.ServiceProvider };
+        if (user is not null)
+            context.User = user; // stands in for a bearer token already validated by UseAuthentication
         context.Request.Method = "POST";
         context.Request.Path = path;
         context.Request.ContentType = "application/json";
@@ -278,17 +280,23 @@ public class AuthController_PasswordRecoveryPipelineTests : IDisposable
     }
 
     [Fact]
-    public async Task Http_MissingTenantHeader_RejectedByMiddleware_ContractUnchanged()
+    public async Task Http_C03_MissingTenantHeader_AnonymousRecovery_GetsGenericControllerResponses()
     {
+        // R2-DEV-03C: the middleware no longer answers TENANT_HEADER_MISSING on these two routes
+        // for anonymous callers; the controller's generic responses are returned instead.
         await SeedAsync(["tenant-a"]);
+        var reference = await ForgotAsync("tenant-a", email: "nobody@example.com");
+        var referenceReset = await ResetAsync("tenant-a", "x");
 
         var forgot = await ForgotAsync(tenant: null);
         var reset = await ResetAsync(tenant: null, token: "x");
 
-        Assert.Equal(400, forgot.Status);
-        Assert.Equal("TENANT_HEADER_MISSING", forgot.Json.GetProperty("code").GetString());
+        Assert.Equal(200, forgot.Status);
+        Assert.Equal(reference.Body, forgot.Body);
+        Assert.Null(TokenOf(forgot));
         Assert.Equal(400, reset.Status);
-        Assert.Equal("TENANT_HEADER_MISSING", reset.Json.GetProperty("code").GetString());
+        Assert.Equal(referenceReset.Body, reset.Body);
+        Assert.DoesNotContain("TENANT_", forgot.Body + reset.Body);
     }
 
     [Fact]
@@ -355,5 +363,256 @@ public class AuthController_PasswordRecoveryPipelineTests : IDisposable
         var stored = await failing.ReadDbAsync(db => db.Set<AppUser>().AsNoTracking()
             .Where(u => u.Id == userId).Select(u => u.PasswordResetTokenHash).SingleAsync());
         Assert.Null(stored);
+    }
+
+    // ═════════════════════════════════════════════════════════════════════════
+    // R2-DEV-03C — anonymous recovery is tenant-uniform through the real pipeline
+    // ═════════════════════════════════════════════════════════════════════════
+
+    private async Task DeactivateAsync(Guid tenantId) =>
+        await WithDbAsync(async db => (await db.Set<TenantEntity>().SingleAsync(t => t.Id == tenantId)).IsActive = false);
+
+    private Microsoft.Extensions.Caching.Memory.IMemoryCache Cache =>
+        _root.GetRequiredService<Microsoft.Extensions.Caching.Memory.IMemoryCache>();
+
+    /// <summary>Stale-ACTIVE cache entries, as a 30-minute middleware cache could hold them.</summary>
+    private void WarmCacheWithStaleActiveEntries(params string[] codes)
+    {
+        foreach (var code in codes)
+            Microsoft.Extensions.Caching.Memory.CacheExtensions.Set(Cache, $"tenant:{TenantCode.Normalize(code)}", new TenantInfo
+            {
+                Id = Guid.NewGuid(), Identifier = TenantCode.Normalize(code), Name = code,
+                ConnectionString = "x", DbProvider = "SqlServer", IsActive = true,
+            }, TimeSpan.FromMinutes(30));
+    }
+
+    private static System.Security.Claims.ClaimsPrincipal Authenticated(string tenantClaim) =>
+        new(new System.Security.Claims.ClaimsIdentity(
+            [new System.Security.Claims.Claim("sub", Guid.NewGuid().ToString()), new System.Security.Claims.Claim("tenant_id", tenantClaim)],
+            authenticationType: "Bearer"));
+
+    [Fact]
+    public async Task Http_C03_Production_Forgot_EveryTenantContext_Status200_ByteIdentical_ColdAndWarmCache()
+    {
+        using var prod = new AuthController_PasswordRecoveryPipelineTests(Environments.Production);
+        var (_, tenants) = await prod.SeedAsync(["tenant-a", "tenant-off"], alsoExisting: ["tenant-z"]);
+        await prod.DeactivateAsync(tenants["tenant-off"].Id);
+
+        string?[] contexts =
+        [
+            null, "", "   ", "no-such-tenant", Guid.NewGuid().ToString(),   // missing / blank / unknown
+            "tenant-off",                                                    // inactive, user IS a member
+            "tenant-z",                                                      // active, non-member
+            "tenant-a", "TENANT-A", tenants["tenant-a"].Id.ToString(),       // active member: token really issued
+        ];
+
+        async Task<List<Response>> RunAsync()
+        {
+            var list = new List<Response>();
+            foreach (var t in contexts) list.Add(await prod.ForgotAsync(t));
+            list.Add(await prod.ForgotAsync("tenant-a", email: "nobody@example.com")); // unknown account
+            return list;
+        }
+
+        var cold = await RunAsync();
+        prod.WarmCacheWithStaleActiveEntries("tenant-off", "no-such-tenant", "tenant-a", "tenant-z");
+        var warm = await RunAsync();
+
+        var reference = cold[^1].Body;
+        Assert.All(cold.Concat(warm), r =>
+        {
+            Assert.Equal(200, r.Status);
+            Assert.Equal(reference, r.Body);   // byte-identical
+            Assert.Null(TokenOf(r));           // Production never exposes a token
+        });
+        Assert.Equal("{\"message\":\"If that email is registered, a reset link has been sent.\",\"resetToken\":null}", reference);
+    }
+
+    [Fact]
+    public async Task Http_C03_Development_TokenExposedOnlyForEligibleActiveMember()
+    {
+        var (_, tenants) = await SeedAsync(["tenant-a", "tenant-off"], alsoExisting: ["tenant-z"]);
+        await DeactivateAsync(tenants["tenant-off"].Id);
+
+        foreach (var t in new string?[] { null, "", "no-such-tenant", "tenant-off", "tenant-z" })
+            Assert.Null(TokenOf(await ForgotAsync(t)));
+        Assert.NotNull(TokenOf(await ForgotAsync("tenant-a")));
+    }
+
+    [Fact]
+    public async Task Http_C03_Reset_MissingUnknownInactiveTenant_AndUnusableTokens_Status400_ByteIdentical()
+    {
+        var (userId, tenants) = await SeedAsync(["tenant-a", "tenant-b", "tenant-off"]);
+        var token = TokenOf(await ForgotAsync("tenant-a"))!;
+        await DeactivateAsync(tenants["tenant-off"].Id);
+        var reference = await ResetAsync("tenant-a", "definitely-not-the-token");
+        Assert.Equal(400, reference.Status);
+        Assert.Equal("{\"error\":\"Invalid or expired password reset token.\"}", reference.Body);
+
+        var refusals = new List<Response>();
+        // A VALID token presented through every wrong tenant context (none consumes it).
+        foreach (var t in new string?[] { null, "", "   ", "no-such-tenant", Guid.NewGuid().ToString(), "tenant-off", "tenant-b" })
+            refusals.Add(await ResetAsync(t, token));
+        refusals.Add(await ResetAsync("tenant-a", token, email: "nobody@example.com"));   // unknown account
+
+        // EXPIRED (correct) token: generic through missing/unknown/inactive tenants.
+        await WithDbAsync(async db => (await db.Set<AppUser>().SingleAsync(u => u.Id == userId)).PasswordResetTokenExpiry = DateTime.UtcNow.AddMinutes(-1));
+        WarmCacheWithStaleActiveEntries("tenant-off", "no-such-tenant");
+        foreach (var t in new string?[] { null, "no-such-tenant", "tenant-off" })
+            refusals.Add(await ResetAsync(t, token));
+        // Pre-existing behaviour, unchanged: only the holder of the correct token, through the
+        // correct ACTIVE tenant, learns that it expired.
+        var expired = await ResetAsync("tenant-a", token);
+        Assert.Equal(400, expired.Status);
+        Assert.Contains("expired", expired.Json.GetProperty("error").GetString());
+
+        // CONSUMED token: redeem once, then replay through every context.
+        var fresh = TokenOf(await ForgotAsync("tenant-a"))!;
+        Assert.Equal(200, (await ResetAsync("tenant-a", fresh)).Status);
+        foreach (var t in new string?[] { "tenant-a", null, "no-such-tenant", "tenant-off" })
+            refusals.Add(await ResetAsync(t, fresh, newPassword: "Another@789"));
+
+        Assert.All(refusals, r =>
+        {
+            Assert.Equal(400, r.Status);
+            Assert.Equal(reference.Body, r.Body);
+        });
+    }
+
+    [Theory]
+    [InlineData("/API/V1/AUTH/FORGOT-PASSWORD")]
+    [InlineData("/api/v1/Auth/forgot-password")]
+    [InlineData("/api/v1/auth/forgot-password/")]
+    public async Task Http_C03_RoutableCasingAndTrailingSlash_AlsoTenantUniform(string path)
+    {
+        using var prod = new AuthController_PasswordRecoveryPipelineTests(Environments.Production);
+        await prod.SeedAsync(["tenant-a"]);
+        var reference = await prod.ForgotAsync("tenant-a");
+
+        foreach (var t in new string?[] { null, "no-such-tenant", "tenant-a" })
+        {
+            var r = await prod.PostAsync(path, new { email = Email }, t);
+            Assert.Equal(200, r.Status);
+            Assert.Equal(reference.Body, r.Body);
+        }
+    }
+
+    [Theory]
+    [InlineData("/api/v1/auth/forgot-password-x")]
+    [InlineData("/api/v1/auth/forgot-password/x")]
+    [InlineData("/api/v1/auth/reset-passwordx")]
+    public async Task Http_C03_NearMissPaths_StillEnforcedByMiddleware(string path)
+    {
+        await SeedAsync(["tenant-a"]);
+
+        var missing = await PostAsync(path, new { email = Email }, null);
+        Assert.Equal(400, missing.Status);
+        Assert.Equal("TENANT_HEADER_MISSING", missing.Json.GetProperty("code").GetString());
+
+        var unknown = await PostAsync(path, new { email = Email }, "no-such-tenant");
+        Assert.Equal(404, unknown.Status);
+        Assert.Equal("TENANT_NOT_FOUND", unknown.Json.GetProperty("code").GetString());
+    }
+
+    [Fact]
+    public async Task Http_C03_AuthenticatedIdentity_OnRecoveryRoutes_KeepsOrdinaryTenantEnforcement()
+    {
+        var (_, tenants) = await SeedAsync(["tenant-a", "tenant-off"]);
+        await DeactivateAsync(tenants["tenant-off"].Id);
+
+        foreach (var path in new[] { "/api/v1/auth/forgot-password", "/api/v1/auth/reset-password" })
+        {
+            object body = new { email = Email, token = "x", newPassword = "NewPassword@456" };
+
+            var missing = await PostAsync(path, body, null, Authenticated("tenant-a"));
+            Assert.Equal(400, missing.Status);
+            Assert.Equal("TENANT_HEADER_MISSING", missing.Json.GetProperty("code").GetString());
+
+            var mismatch = await PostAsync(path, body, "tenant-off", Authenticated("tenant-a"));
+            Assert.Equal(403, mismatch.Status);
+            Assert.Equal("TENANT_MISMATCH", mismatch.Json.GetProperty("code").GetString());
+
+            var unknown = await PostAsync(path, body, "ghost", Authenticated("ghost"));
+            Assert.Equal(404, unknown.Status);
+            Assert.Equal("TENANT_NOT_FOUND", unknown.Json.GetProperty("code").GetString());
+
+            WarmCacheWithStaleActiveEntries("tenant-off"); // authenticated callers never trust the cache
+            var inactive = await PostAsync(path, body, "tenant-off", Authenticated("tenant-off"));
+            Assert.Equal(403, inactive.Status);
+            Assert.Equal("TENANT_INACTIVE", inactive.Json.GetProperty("code").GetString());
+        }
+
+        // Active, matching tenant: reaches the controller as before.
+        var ok = await PostAsync("/api/v1/auth/forgot-password", new { email = Email }, "tenant-a", Authenticated("tenant-a"));
+        Assert.Equal(200, ok.Status);
+        Assert.Equal(Generic, ok.Json.GetProperty("message").GetString());
+    }
+
+    /// <summary>
+    /// R2-DEV-03C follow-up — EVERY path the real router maps to a recovery action gets the
+    /// anonymous behaviour, and no path that does not reach those actions gets the exception.
+    /// For each candidate: with a valid ACTIVE tenant header, does routing reach the action
+    /// (controller body) or not (404, empty body)? Then, with an UNKNOWN tenant: a routable path
+    /// must get the controller's generic answer (exception applied), never TENANT_NOT_FOUND.
+    /// (Kestrel decodes %-escapes except %2F and removes dot segments BEFORE the pipeline, so the
+    /// middleware and the router always see the same PathString; those forms reduce to the ones here.)
+    /// </summary>
+    [Fact]
+    public async Task Http_C03_EveryRoutableRecoveryPathVariant_GetsAnonymousBehaviour_NoOtherPathDoes()
+    {
+        using var prod = new AuthController_PasswordRecoveryPipelineTests(Environments.Production);
+        await prod.SeedAsync(["tenant-a"]);
+        string[] actions = ["forgot-password", "reset-password"];
+        Func<string, string>[] shapes =
+        [
+            a => $"/api/v1/auth/{a}",
+            a => $"/API/V1/AUTH/{a.ToUpperInvariant()}",
+            a => $"/Api/V1/Auth/{char.ToUpperInvariant(a[0])}{a[1..]}",
+            a => $"/api/v1/auth/{a}/",
+            a => $"/api/v1/auth/{a}//",
+            a => $"/api/v1/auth//{a}",
+            a => $"//api/v1/auth/{a}",
+            a => $"/api//v1/auth/{a}",
+            a => $"/api/v1/auth/{a} ",
+            a => $"/api/v1/auth/{a}.",
+            a => $"/api/v1/auth/{a}/x",
+            a => $"/api/v1/auth/{a}x",
+            a => $"/api/v1/auth/./{a}",
+        ];
+
+        var routable = new List<string>();
+        foreach (var action in actions)
+        foreach (var shape in shapes)
+        {
+            var path = shape(action);
+            object body = new { email = Email, token = "x", newPassword = "NewPassword@456" };
+            var withActive = await prod.PostAsync(path, body, "tenant-a");
+            var reachesAction = withActive.Status is 200 or 400 && withActive.Body.Length > 0
+                && !withActive.Body.Contains("TENANT_", StringComparison.Ordinal);
+            var withUnknown = await prod.PostAsync(path, body, "no-such-tenant");
+            var withMissing = await prod.PostAsync(path, body, null);
+
+            if (reachesAction)
+            {
+                routable.Add(path);
+                Assert.Equal(withActive.Status, withUnknown.Status);   // same generic answer regardless of tenant
+                Assert.Equal(withActive.Status, withMissing.Status);
+                Assert.DoesNotContain("TENANT_", withUnknown.Body + withMissing.Body);
+            }
+            else
+            {
+                // Not an action route: ordinary enforcement still answers first.
+                Assert.Equal("TENANT_NOT_FOUND", withUnknown.Json.GetProperty("code").GetString());
+                Assert.Equal("TENANT_HEADER_MISSING", withMissing.Json.GetProperty("code").GetString());
+            }
+        }
+
+        // Pin the routable set so a routing change cannot silently widen or narrow it.
+        string[] expected =
+        [
+            "/api/v1/auth/forgot-password", "/API/V1/AUTH/FORGOT-PASSWORD", "/Api/V1/Auth/Forgot-password", "/api/v1/auth/forgot-password/",
+            "/api/v1/auth/reset-password", "/API/V1/AUTH/RESET-PASSWORD", "/Api/V1/Auth/Reset-password", "/api/v1/auth/reset-password/",
+        ];
+        Assert.Equal(expected.Order(StringComparer.Ordinal), routable.Order(StringComparer.Ordinal));
     }
 }
