@@ -1,9 +1,12 @@
 using System.Security.Claims;
 using ERP.Application.Abstractions.Identity;
 using ERP.Application.Abstractions.Identity.Contracts;
+using ERP.Api.RateLimiting;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.RateLimiting;
 
 namespace ERP.Api.Controllers.v1;
 
@@ -113,6 +116,41 @@ public class AuthController : ControllerBase
 
         var result = await _authService.LogoutAsync(userId.Value, request.RefreshToken);
         return result.IsSuccess ? NoContent() : BadRequest(new { error = result.Error.Message });
+    }
+
+    /// <summary>
+    /// POST /api/v1/auth/revoke-session — B1, REVOCATION-ONLY.
+    /// Revokes one device-session family proven by its signed access token (expiry ignored) and
+    /// the paired refresh token. Anonymous by design: the proof is in the body, and the tenant is
+    /// taken from the signed token, never from X-Tenant-Id. Never issues or rotates credentials.
+    /// <list type="bullet">
+    /// <item>204 — revoked now, or already revoked (idempotent).</item>
+    /// <item>401 — any invalid proof; one uniform body whatever the reason.</item>
+    /// <item>503 REVOCATION_UNCONFIRMED — commit outcome unknown; retry (idempotent).</item>
+    /// <item>503 REVOCATION_NOT_APPLIED — database failure, nothing applied; retry.</item>
+    /// <item>429 — rate limit (per client address).</item>
+    /// </list>
+    /// </summary>
+    [HttpPost("revoke-session")]
+    [AllowAnonymous]
+    [EnableRateLimiting(RevocationRateLimit.PolicyName)]
+    [RequestSizeLimit(16 * 1024)] // two tokens: 8 KiB access-token cap + refresh token + JSON framing
+    public async Task<IActionResult> RevokeSession([FromBody] RevokeSessionRequest? request, CancellationToken cancellationToken)
+    {
+        var result = await _authService.RevokeDeviceSessionAsync(
+            request ?? new RevokeSessionRequest(string.Empty, string.Empty), cancellationToken);
+
+        if (result.IsSuccess)
+            return NoContent();
+
+        return result.Error.Code switch
+        {
+            "Auth.RevocationUnconfirmed" => StatusCode(StatusCodes.Status503ServiceUnavailable,
+                new { error = "Revocation could not be confirmed. Retry.", code = "REVOCATION_UNCONFIRMED" }),
+            "Auth.RevocationNotApplied" => StatusCode(StatusCodes.Status503ServiceUnavailable,
+                new { error = "Revocation was not applied. Retry.", code = "REVOCATION_NOT_APPLIED" }),
+            _ => Unauthorized(new { error = "Invalid revocation proof." }),
+        };
     }
 
     /// <summary>

@@ -94,6 +94,7 @@ public sealed class TenantDeactivationRevocationTests : IDisposable
         }
 
         public System.Security.Claims.ClaimsPrincipal? GetPrincipalFromExpiredToken(string token) => inner.GetPrincipalFromExpiredToken(token);
+        public System.Security.Claims.ClaimsPrincipal? ValidateRevocationProofToken(string token) => inner.ValidateRevocationProofToken(token);
     }
 
     private sealed record AuthRequest(AuthService Service, MasterDbContext Context, HookedTokenService Tokens,

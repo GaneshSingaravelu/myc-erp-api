@@ -44,4 +44,12 @@ public interface ITokenService
     /// to look up the refresh token in the database.
     /// </summary>
     System.Security.Claims.ClaimsPrincipal? GetPrincipalFromExpiredToken(string token);
+
+    /// <summary>
+    /// B1 — strict, non-throwing validation of an access token presented as revocation proof.
+    /// Signature (HS256 only, signed token required), issuer and audience are validated;
+    /// lifetime is NOT (an expired token is valid proof) but an <c>exp</c> claim is required.
+    /// Returns null for anything that fails. Claims keep their JWT-native short names.
+    /// </summary>
+    System.Security.Claims.ClaimsPrincipal? ValidateRevocationProofToken(string token);
 }

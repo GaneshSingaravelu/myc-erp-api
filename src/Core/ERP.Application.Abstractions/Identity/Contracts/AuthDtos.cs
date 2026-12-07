@@ -52,6 +52,15 @@ public record RefreshTokenRequest(string AccessToken, string RefreshToken);
 public record LogoutRequest(string RefreshToken);
 
 // ──────────────────────────────────────────────────────
+// REVOKE DEVICE SESSION (B1 — revocation-only, anonymous, proof in body)
+// ──────────────────────────────────────────────────────
+/// <summary>
+/// Proof of ONE device-session family: the signed access token (may be expired) and the refresh
+/// token it was issued with. No tenant field — the tenant is taken from the signed token.
+/// </summary>
+public record RevokeSessionRequest(string AccessToken, string RefreshToken);
+
+// ──────────────────────────────────────────────────────
 // CHANGE PASSWORD
 // ──────────────────────────────────────────────────────
 public record ChangePasswordRequest(string CurrentPassword, string NewPassword);

@@ -48,6 +48,12 @@ namespace ERP.Infrastructure.Tenant;
 /// tenant from the Master DB and answers missing/unknown/inactive tenants with the same generic
 /// response it gives an unknown account, so the middleware's tenant errors cannot disclose them.
 ///
+/// EXCEPTION — ANONYMOUS DEVICE-SESSION REVOCATION (B1):
+/// An anonymous POST to exactly /api/v1/auth/revoke-session is passed through the same way. That
+/// endpoint takes its tenant ONLY from the signed access token in the body and ignores
+/// X-Tenant-Id, and it answers every invalid proof with one uniform error, so the middleware's
+/// tenant errors (and cache timing) must not answer first and disclose tenant existence/status.
+///
 /// REGISTRATION IN Program.cs:
 /// ============================
 ///   app.UseMiddleware&lt;TenantMiddleware&gt;();  // Add to pipeline
@@ -100,7 +106,8 @@ public class TenantMiddleware
         // timing). So these requests pass straight through: no header check, no cache access,
         // no store lookup, nothing placed in HttpContext.Items. Authenticated identities never
         // take this branch and keep the full enforcement below (mismatch, fresh lookup, 404/403).
-        if (IsAnonymousPasswordRecoveryRequest(context))
+        // B1: the anonymous revocation-only endpoint is passed through for the same reason.
+        if (IsAnonymousTenantUniformAuthRequest(context))
         {
             await _next(context);
             return;
@@ -258,14 +265,15 @@ public class TenantMiddleware
 
     /// <summary>
     /// R2-DEV-03C — true only for an ANONYMOUS <c>POST</c> to exactly
-    /// <c>/api/v1/auth/forgot-password</c> or <c>/api/v1/auth/reset-password</c>.
+    /// <c>/api/v1/auth/forgot-password</c> or <c>/api/v1/auth/reset-password</c>
+    /// (B1: or <c>/api/v1/auth/revoke-session</c>).
     /// <para>The path is compared whole and case-insensitively (routing is case-insensitive, so
     /// every casing reaches the same action), allowing only the single trailing <c>/</c> that
     /// routing also maps to the same action. Anything else — another method, a sub-path, a
     /// sibling such as <c>forgot-password-x</c> — gets ordinary tenant enforcement.</para>
     /// <para>An authenticated identity (a validated bearer token) is never exempt.</para>
     /// </summary>
-    private static bool IsAnonymousPasswordRecoveryRequest(HttpContext context)
+    private static bool IsAnonymousTenantUniformAuthRequest(HttpContext context)
     {
         if (context.User.Identity?.IsAuthenticated == true)
             return false;
@@ -281,11 +289,13 @@ public class TenantMiddleware
             path = path[..^1];
 
         return string.Equals(path, ForgotPasswordPath, StringComparison.OrdinalIgnoreCase)
-            || string.Equals(path, ResetPasswordPath, StringComparison.OrdinalIgnoreCase);
+            || string.Equals(path, ResetPasswordPath, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(path, RevokeSessionPath, StringComparison.OrdinalIgnoreCase);
     }
 
     private const string ForgotPasswordPath = "/api/v1/auth/forgot-password";
     private const string ResetPasswordPath = "/api/v1/auth/reset-password";
+    private const string RevokeSessionPath = "/api/v1/auth/revoke-session";
 
     /// <summary>
     /// Some endpoints don't need tenant resolution (public endpoints).

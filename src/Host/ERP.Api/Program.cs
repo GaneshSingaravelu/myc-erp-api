@@ -1,4 +1,5 @@
 using ERP.Api.Middleware;
+using ERP.Api.RateLimiting;
 using ERP.Application.Abstractions.Behaviors;
 using ERP.Production.Application.Behaviors;
 using ERP.Identity.Extensions;
@@ -152,6 +153,9 @@ builder.Services.AddCors(options =>
 // --- Health Checks ---
 builder.Services.AddHealthChecks();
 
+// --- B1: rate limit for the anonymous revocation-only endpoint (opt-in per endpoint) ---
+builder.Services.AddRevocationRateLimiting();
+
 // ============================================================================
 // STEP 3: BUILD THE APPLICATION
 // ============================================================================
@@ -181,6 +185,11 @@ app.UseHttpsRedirection();
 
 // 4. CORS (must be before Auth)
 app.UseCors("AllowAngular");
+
+// 4b. Rate limiting (B1). Only endpoints carrying [EnableRateLimiting] are limited — today just
+// POST /api/v1/auth/revoke-session. Placed before authentication so a flood is refused before any
+// token or database work. Routing runs implicitly first, so endpoint metadata is available.
+app.UseRateLimiter();
 
 // 5. Authentication (validates JWT token, sets HttpContext.User)
 app.UseAuthentication();

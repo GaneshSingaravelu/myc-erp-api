@@ -34,6 +34,18 @@ public class RefreshTokenSettings
     /// </summary>
     public int DuplicateWindowSeconds { get; set; } = 10;
 
+    /// <summary>Upper bound for <see cref="ConsumedProofWindowMinutes"/>: 24 hours.</summary>
+    public const int MaxConsumedProofWindowMinutes = 1440;
+
+    /// <summary>
+    /// B1 — how long after its consumption a CONSUMED token pair is still accepted as proof by the
+    /// revocation-only endpoint (POST /api/v1/auth/revoke-session). Proposed default: 60 minutes
+    /// (one access-token lifetime). It is always further capped by the session's absolute expiry
+    /// and by the history record's RetainUntil, so it can never exceed either. The CURRENT pair of
+    /// a family is accepted until the family's absolute expiry.
+    /// </summary>
+    public int ConsumedProofWindowMinutes { get; set; } = 60;
+
     /// <summary>Throws when the settings cannot be used safely. Called at startup (fail closed).</summary>
     public static void Validate(RefreshTokenSettings? settings)
     {
@@ -52,5 +64,9 @@ public class RefreshTokenSettings
 
         if (settings.DuplicateWindowSeconds is < 1 or > 300)
             throw new InvalidOperationException($"{SectionName}:DuplicateWindowSeconds must be between 1 and 300.");
+
+        if (settings.ConsumedProofWindowMinutes < 1 || settings.ConsumedProofWindowMinutes > MaxConsumedProofWindowMinutes)
+            throw new InvalidOperationException(
+                $"{SectionName}:ConsumedProofWindowMinutes must be between 1 and {MaxConsumedProofWindowMinutes}.");
     }
 }

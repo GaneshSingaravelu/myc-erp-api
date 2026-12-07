@@ -598,6 +598,194 @@ public class AuthService : IAuthService
         return Result.Success();
     }
 
+    /// <summary>Upper bound on a presented access token (characters); larger is never ours.</summary>
+    public const int MaxRevocationAccessTokenLength = 8192;
+
+    /// <summary>Upper bound on a presented refresh token (ours are 88 base64 characters).</summary>
+    public const int MaxRevocationRefreshTokenLength = 512;
+
+    /// <summary>
+    /// B1 — REVOCATION-ONLY ENDPOINT. Revokes exactly one device-session family (UserSession.Id).
+    ///
+    /// PROOF (all of it must hold, otherwise the uniform <c>Auth.InvalidRevocationProof</c>):
+    /// <list type="number">
+    /// <item>The access token is OUR token: HS256 signature, issuer, audience, signed, has
+    /// <c>exp</c> (<see cref="ITokenService.ValidateRevocationProofToken"/>). It may be expired, but
+    /// not by more than the absolute session lifetime.</item>
+    /// <item>It carries <c>sub</c> (a Guid), a non-empty <c>jti</c> and a non-empty
+    /// <c>tenant_id</c> that resolves to an existing tenant.</item>
+    /// <item>The refresh-token digest is either the family's CURRENT digest with the family's
+    /// current JTI, or a CONSUMED digest recorded with exactly this JTI (the signed pair), for the
+    /// same user — the token pair is bound, so a digest alone is never enough.</item>
+    /// <item>A consumed pair is accepted only within
+    /// <see cref="RefreshTokenSettings.ConsumedProofWindowMinutes"/> of its consumption and before
+    /// the record's RetainUntil.</item>
+    /// <item>The family belongs to that user and to that tenant, and its absolute expiry has not
+    /// passed.</item>
+    /// </list>
+    ///
+    /// EFFECT: the family is revoked with the existing versioned, atomic revocation
+    /// (<see cref="SaveRevokingSessionsAsync"/>: RotationVersion + 1, re-read and re-apply on a
+    /// conflict) inside one Master DB transaction. An already revoked family is a success with no
+    /// write (idempotent; its original reason is kept). Nothing else is touched: no credentials
+    /// are issued or rotated, no consumed-token history is written, other families are untouched.
+    /// Tenant status, user status and membership are deliberately NOT required — revoking is
+    /// always allowed for a valid proof, and checking them would only disclose them.
+    ///
+    /// OUTCOMES: an unknown commit outcome is <c>Auth.RevocationUnconfirmed</c>; any other
+    /// recognisable database failure is <c>Auth.RevocationNotApplied</c>. Neither is ever reported
+    /// as success, and both are safe to retry (idempotent).
+    /// </summary>
+    public async Task<Result> RevokeDeviceSessionAsync(RevokeSessionRequest request, CancellationToken cancellationToken = default)
+    {
+        var invalid = Result.Failure(Error.Validation("Auth.InvalidRevocationProof", "Invalid revocation proof."));
+
+        // ── Stateless checks first: an invalid caller costs no database work. ──
+        if (request is null
+            || string.IsNullOrEmpty(request.AccessToken) || string.IsNullOrEmpty(request.RefreshToken)
+            || request.AccessToken.Length > MaxRevocationAccessTokenLength
+            || request.RefreshToken.Length > MaxRevocationRefreshTokenLength)
+            return RejectRevocation(invalid, "malformed request");
+
+        var principal = _tokenService.ValidateRevocationProofToken(request.AccessToken);
+        if (principal is null)
+            return RejectRevocation(invalid, "access token not valid");
+
+        // No legacy "nameid" fallback here: only the current claim contract is accepted.
+        var subClaim = principal.FindFirst(JwtRegisteredClaimNames.Sub)?.Value;
+        var jti = principal.FindFirst(JwtRegisteredClaimNames.Jti)?.Value;
+        var tenantClaim = principal.FindFirst("tenant_id")?.Value;
+        var expClaim = principal.FindFirst(JwtRegisteredClaimNames.Exp)?.Value;
+
+        if (!Guid.TryParse(subClaim, out var userId)
+            || string.IsNullOrWhiteSpace(jti)
+            || string.IsNullOrWhiteSpace(tenantClaim)
+            || !long.TryParse(expClaim, out var expSeconds))
+            return RejectRevocation(invalid, "required claims missing");
+
+        var now = DateTime.UtcNow;
+        var absoluteLifetime = TimeSpan.FromDays(_jwtSettings.RefreshTokenExpirationDays);
+        DateTime tokenExpiry;
+        try
+        {
+            tokenExpiry = DateTimeOffset.FromUnixTimeSeconds(expSeconds).UtcDateTime;
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            return RejectRevocation(invalid, "exp out of range");
+        }
+
+        // A token that expired longer ago than any session can live cannot belong to a live
+        // family; refuse it before touching the database.
+        if (tokenExpiry < now - absoluteLifetime)
+            return RejectRevocation(invalid, "access token older than the absolute session lifetime");
+
+        var presentedHash = _refreshTokenHasher.Hash(request.RefreshToken);
+
+        UserSession? family;
+        string proofKind;
+        try
+        {
+            var tenantId = await ResolveTenantIdAsync(tenantClaim);
+            if (tenantId is null)
+                return RejectRevocation(invalid, "tenant claim does not resolve");
+
+            family = await _sessions.FindByRefreshTokenHashAsync(userId, presentedHash, cancellationToken);
+            if (family is not null)
+            {
+                if (!FixedTimeEquals(family.AccessTokenJti, jti))
+                    return RejectRevocation(invalid, "current refresh token not paired with this access token");
+                proofKind = "current";
+            }
+            else
+            {
+                var consumed = await _sessions.FindConsumedByHashAsync(presentedHash, cancellationToken);
+                if (consumed is null
+                    || consumed.UserId != userId
+                    || !FixedTimeEquals(consumed.AccessTokenJti, jti))
+                    return RejectRevocation(invalid, "no matching current or consumed pair");
+
+                var window = TimeSpan.FromMinutes(_refreshTokenSettings.ConsumedProofWindowMinutes);
+                if (now - consumed.ConsumedAt > window || now >= consumed.RetainUntil)
+                    return RejectRevocation(invalid, "consumed pair outside the proof window");
+
+                family = await _sessions.GetByIdAsync(consumed.SessionId, cancellationToken);
+                if (family is null || family.UserId != userId)
+                    return RejectRevocation(invalid, "consumed pair has no family for this user");
+                proofKind = "consumed";
+            }
+
+            if (family.TenantId != tenantId.Value)
+                return RejectRevocation(invalid, "tenant binding mismatch");
+
+            // A live family past its absolute expiry is no longer a valid proof target. An ALREADY
+            // revoked one is answered idempotently below (204) — only a valid-proof holder sees it.
+            if (now >= family.ExpiresAt && !family.IsRevoked)
+                return RejectRevocation(invalid, "family past its absolute expiry");
+        }
+        catch (Exception ex) when (IsExpectedDatabaseFailure(ex))
+        {
+            _logger.LogError(ex, "Device-session revocation: database failure while verifying the proof; nothing applied");
+            return Result.Failure(Error.Validation("Auth.RevocationNotApplied", "Revocation was not applied. Retry."));
+        }
+
+        if (family.IsRevoked)
+        {
+            _logger.LogInformation(
+                "Device-session revocation: family {SessionId} of user {UserId} was already revoked ({Reason}); no change",
+                family.Id, userId, family.RevokedReason);
+            return Result.Success();
+        }
+
+        try
+        {
+            // The existing versioned revocation, inside one explicit transaction so an ambiguous
+            // COMMIT surfaces as MasterCommitOutcomeUnknownException. No tenant lock: revocation
+            // only ever narrows access, and a racing 03B deactivation that wins simply makes this
+            // a no-op (the conflict re-read sees IsRevoked and keeps its reason).
+            await _unitOfWork.ExecuteInTransactionAsync(async _ =>
+            {
+                await SaveRevokingSessionsAsync([family], DeviceRevokedReason, now);
+                return MasterTransactionDecision<bool>.Commit(true);
+            }, cancellationToken);
+        }
+        catch (MasterCommitOutcomeUnknownException ex)
+        {
+            _logger.LogError(ex,
+                "Device-session revocation of family {SessionId} (user {UserId}): commit outcome UNKNOWN; reported as unconfirmed",
+                family.Id, userId);
+            return Result.Failure(Error.Validation("Auth.RevocationUnconfirmed", "Revocation could not be confirmed. Retry."));
+        }
+        catch (Exception ex) when (IsExpectedDatabaseFailure(ex))
+        {
+            _logger.LogError(ex,
+                "Device-session revocation of family {SessionId} (user {UserId}): failed before commit and was rolled back",
+                family.Id, userId);
+            return Result.Failure(Error.Validation("Auth.RevocationNotApplied", "Revocation was not applied. Retry."));
+        }
+
+        _logger.LogInformation(
+            "Device-session revocation: family {SessionId} of user {UserId} revoked with a {ProofKind} token pair",
+            family.Id, userId, proofKind);
+        return Result.Success();
+    }
+
+    /// <summary>B1 — RevokedReason written by the revocation-only endpoint.</summary>
+    public const string DeviceRevokedReason = "DeviceRevoked";
+
+    private Result RejectRevocation(Result invalid, string reason)
+    {
+        // Reason is for operators only; the caller always gets the same error. No token, digest
+        // or identifier from an unverified proof is logged.
+        _logger.LogInformation("Device-session revocation rejected: {Reason}", reason);
+        return invalid;
+    }
+
+    private static bool FixedTimeEquals(string a, string b) =>
+        CryptographicOperations.FixedTimeEquals(
+            System.Text.Encoding.UTF8.GetBytes(a),
+            System.Text.Encoding.UTF8.GetBytes(b));
+
     public async Task<Result> ChangePasswordAsync(Guid userId, string currentPassword, string newPassword)
     {
         var user = await _users.GetByIdAsync(userId);
