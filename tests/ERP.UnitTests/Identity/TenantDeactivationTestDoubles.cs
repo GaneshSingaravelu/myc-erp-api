@@ -139,6 +139,8 @@ public sealed class HookedUserSessionRepository(IUserSessionRepository inner, Ca
         => inner.FindActiveByRefreshTokenHashAsync(userId, refreshTokenHash, nowUtc, cancellationToken);
     public Task<UserSession?> FindNonRevokedByRefreshTokenHashAsync(Guid userId, string refreshTokenHash, CancellationToken cancellationToken = default)
         => inner.FindNonRevokedByRefreshTokenHashAsync(userId, refreshTokenHash, cancellationToken);
+    public Task<UserSession?> FindByRefreshTokenHashAsync(Guid userId, string refreshTokenHash, CancellationToken cancellationToken = default)
+        => inner.FindByRefreshTokenHashAsync(userId, refreshTokenHash, cancellationToken);
     public Task<UserSession?> GetByIdAsync(Guid sessionId, CancellationToken cancellationToken = default) => inner.GetByIdAsync(sessionId, cancellationToken);
     public Task<List<UserSession>> GetActiveSessionsForUserAsync(Guid userId, CancellationToken cancellationToken = default) => inner.GetActiveSessionsForUserAsync(userId, cancellationToken);
     public Task ReloadAsync(IEnumerable<UserSession> sessions, CancellationToken cancellationToken = default) => inner.ReloadAsync(sessions, cancellationToken);

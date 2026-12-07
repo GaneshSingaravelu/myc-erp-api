@@ -38,6 +38,14 @@ public sealed class UserSessionRepository : IUserSessionRepository
                 && s.RefreshTokenHash == refreshTokenHash
                 && !s.IsRevoked, cancellationToken);
 
+    public Task<UserSession?> FindByRefreshTokenHashAsync(
+        Guid userId,
+        string refreshTokenHash,
+        CancellationToken cancellationToken = default)
+        => _context.Set<UserSession>()
+            .FirstOrDefaultAsync(s => s.UserId == userId
+                && s.RefreshTokenHash == refreshTokenHash, cancellationToken);
+
     public Task<UserSession?> GetByIdAsync(Guid sessionId, CancellationToken cancellationToken = default)
         => _context.Set<UserSession>().FirstOrDefaultAsync(s => s.Id == sessionId, cancellationToken);
 

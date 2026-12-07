@@ -26,4 +26,16 @@ public interface IAuthService
     /// which must still be active, with the user still an active member.
     /// </summary>
     Task<Result> ResetPasswordAsync(ResetPasswordRequest request, string tenantId);
+
+    /// <summary>
+    /// B1 — revocation-only: revokes exactly ONE device-session family, proven by a correctly
+    /// signed access token (expired is fine) together with its paired refresh token (the
+    /// family's current one, or a consumed one inside the bounded window). Never issues or
+    /// rotates credentials. Tenant and user come only from the signed token and the session —
+    /// never from a header. Idempotent for a valid proof.
+    /// <para>Failure codes: <c>Auth.InvalidRevocationProof</c> (uniform for every invalid proof),
+    /// <c>Auth.RevocationUnconfirmed</c> (commit outcome unknown), <c>Auth.RevocationNotApplied</c>
+    /// (database failure, nothing applied). Both of the latter are safe to retry.</para>
+    /// </summary>
+    Task<Result> RevokeDeviceSessionAsync(RevokeSessionRequest request, CancellationToken cancellationToken = default);
 }

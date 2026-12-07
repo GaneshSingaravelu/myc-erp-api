@@ -38,6 +38,16 @@ public interface IUserSessionRepository
         string refreshTokenHash,
         CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// B1 — find a session by (userId, CURRENT refresh-token digest) whatever its state (revoked
+    /// or not, expired or not). Used by the revocation-only endpoint so that a repeated valid
+    /// revocation is recognised and answered idempotently. Tracked (it may be revoked next).
+    /// </summary>
+    Task<UserSession?> FindByRefreshTokenHashAsync(
+        Guid userId,
+        string refreshTokenHash,
+        CancellationToken cancellationToken = default);
+
     /// <summary>Get a session by its Id (the device session family).</summary>
     Task<UserSession?> GetByIdAsync(Guid sessionId, CancellationToken cancellationToken = default);
 

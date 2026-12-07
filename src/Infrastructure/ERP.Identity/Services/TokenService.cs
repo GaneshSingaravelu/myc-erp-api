@@ -138,4 +138,45 @@ public class TokenService : ITokenService
 
         return principal;
     }
+
+    /// <inheritdoc />
+    public ClaimsPrincipal? ValidateRevocationProofToken(string token)
+    {
+        if (string.IsNullOrEmpty(token))
+            return null;
+
+        var validationParameters = new TokenValidationParameters
+        {
+            ValidateIssuer = true,
+            ValidIssuer = _jwtSettings.Issuer,
+            ValidateAudience = true,
+            ValidAudience = _jwtSettings.Audience,
+            ValidateIssuerSigningKey = true,
+            IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(_jwtSettings.SecretKey)),
+            // Pin the algorithm up front (no "none", no other HMAC or asymmetric algorithm).
+            ValidAlgorithms = [SecurityAlgorithms.HmacSha256],
+            RequireSignedTokens = true,
+            // An expired token is acceptable proof; the absolute bound is enforced by AuthService.
+            ValidateLifetime = false,
+            RequireExpirationTime = true,
+        };
+
+        try
+        {
+            var handler = new JwtSecurityTokenHandler { MapInboundClaims = false };
+            var principal = handler.ValidateToken(token, validationParameters, out var securityToken);
+
+            if (securityToken is not JwtSecurityToken jwt
+                || !string.Equals(jwt.Header.Alg, SecurityAlgorithms.HmacSha256, StringComparison.Ordinal))
+                return null;
+
+            return principal;
+        }
+        catch (Exception)
+        {
+            // Malformed, tampered, oversized, wrong issuer/audience/algorithm: not proof (fail
+            // closed). The token value is never logged.
+            return null;
+        }
+    }
 }
